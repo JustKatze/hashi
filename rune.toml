@@ -1,0 +1,11 @@
+[dev]
+bin = "hashi"
+patch = ["crates/hashi-app/src/ui/**/*.rs"]
+
+[bundle]
+name = "Hashi"
+identifier = "io.hashi.app"
+bin = "hashi"
+icon = "assets/logo-squircle.png"
+category = "DeveloperTool"
+description = "Cross-platform SFTP, FTP, and FTPS client built with Rust and Rune"

@@ -1,0 +1,32 @@
+[package]
+name = "hashi-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+tokio.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+chrono.workspace = true
+thiserror.workspace = true
+async-trait.workspace = true
+directories.workspace = true
+uuid.workspace = true
+tracing.workspace = true
+
+# Pure-Rust SFTP (no OpenSSL / C dependencies)
+russh = "0.51"
+russh-sftp = "2.1"
+
+# Pure-Rust FTP & FTPS (rustls, no OpenSSL)
+suppaftp = { version = "7", default-features = false, features = ["tokio-rustls"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
+webpki-roots = "0.26"
+
+# Cross-platform filesystem watcher for WinSCP-style AutoSync
+notify = "8"
+
+[dev-dependencies]
+tempfile = "3"

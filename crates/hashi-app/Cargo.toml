@@ -1,0 +1,23 @@
+[package]
+name = "hashi-app"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "hashi"
+path = "src/main.rs"
+
+[features]
+default = []
+hot = ["rune/hot"]
+tooling = ["rune/tooling"]
+
+[dependencies]
+rune.workspace = true
+hashi-core.workspace = true
+tokio.workspace = true
+chrono.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+uuid.workspace = true

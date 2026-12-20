@@ -1,0 +1,10 @@
+/target
+**/*.rs.bk
+*.pdb
+.DS_Store
+Thumbs.db
+*.png
+*.mp4
+*.jsonl
+!docs/**/*.png
+!assets/**/*.png

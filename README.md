@@ -1,0 +1,93 @@
+<p align="center">
+  <img src="assets/logo-squircle.png" alt="Hashi Logo" width="96" height="96" />
+</p>
+
+<h1 align="center">Hashi (橋 · はし)</h1>
+
+<p align="center">
+  <strong>A fast, minimalist SFTP, FTP &amp; FTPS client built with Rust and <a href="https://github.com/anomalyco/rune">Rune</a>.</strong><br />
+  Native GPU-rendered desktop app for <strong>macOS</strong>, <strong>Linux</strong>, and <strong>Windows</strong> — zero Electron, zero OpenSSL.
+</p>
+
+<p align="center">
+  <a href="https://github.com/JustKatze/hashi/actions/workflows/ci.yml">
+    <img src="https://github.com/JustKatze/hashi/actions/workflows/ci.yml/badge.svg" alt="CI" />
+  </a>
+  <a href="https://github.com/JustKatze/hashi/releases">
+    <img src="https://img.shields.io/github/v/release/JustKatze/hashi?color=B8432E" alt="Release" />
+  </a>
+  <img src="https://img.shields.io/badge/Rust-2024-orange?logo=rust" alt="Rust 2024" />
+  <img src="https://img.shields.io/badge/License-MIT-blue" alt="MIT License" />
+</p>
+
+---
+
+## Screenshots
+
+<table>
+  <tr>
+    <td align="center"><strong>Light Mode</strong></td>
+    <td align="center"><strong>Dark Mode</strong></td>
+  </tr>
+  <tr>
+    <td><img src="docs/screenshots/light.png" alt="Hashi Light Mode" width="100%" /></td>
+    <td><img src="docs/screenshots/dark.png" alt="Hashi Dark Mode" width="100%" /></td>
+  </tr>
+</table>
+
+---
+
+## Features
+
+- **Pure-Rust Protocols (zero OpenSSL / C dependencies)**
+  - **SFTP** powered by `russh` + `russh-sftp` with SHA-256 host-key verification, `known_hosts` persistence, cipher display, and live latency monitoring.
+  - **FTP & Explicit FTPS** powered by `suppaftp` + `rustls` + `webpki-roots`.
+- **1Password, Bitwarden & System SSH-Agent**
+  - Auto-detects **1Password SSH-Agent**, **Bitwarden SSH-Agent**, and the **System SSH-Agent** on macOS, Linux, and Windows.
+  - Lists available public keys live and signs directly through the agent — private keys never leave your vault.
+- **WinSCP-Style AutoSync („Verzeichnis synchron halten“)**
+  - Toggle live AutoSync (`⚡`) to recursively watch your local directory (`notify`), debounce rapid editor saves, ignore `.git`/`target`/`node_modules`/temp files, and automatically upload changes to the server.
+- **Dual-Pane File Browser & Concurrent Transfer Queue**
+  - `手元 Lokal` & `遠隔 Remote` panes with clickable breadcrumbs, sortable columns (`NAME`, `GRÖSSE`, `GEÄNDERT`, `RECHTE`), saved connection profiles (`VERBINDUNGEN · 接続`), and 4 parallel transfers with live progress bars and throughput.
+- **Native GPU UI & Custom Window Chrome**
+  - Built on [Rune](https://github.com/anomalyco/rune) with analytic spring animations, Light & Dark themes, hover tooltips, and a custom cross-platform titlebar/navbar.
+
+---
+
+## Download
+
+Prebuilt binaries for **macOS (Apple Silicon & Intel)**, **Linux (x86_64)**, and **Windows (x86_64)** are published on the [**Releases**](https://github.com/JustKatze/hashi/releases) page.
+
+---
+
+## Build from Source
+
+```sh
+git clone https://github.com/JustKatze/hashi.git
+cd hashi
+cargo run --release --bin hashi
+```
+
+### Linux Runtime Dependencies
+
+Rune dynamically loads Wayland/XKB libraries at runtime:
+
+- **Arch Linux**: `sudo pacman -S libxkbcommon wayland`
+- **Debian / Ubuntu**: `sudo apt install libxkbcommon0 libwayland-client0 libxkbcommon-x11-0 mesa-vulkan-drivers`
+- **Fedora**: `sudo dnf install libxkbcommon wayland-client`
+
+### Tests & Headless Snapshots
+
+```sh
+# Run all unit & headless UI tests
+cargo test --workspace
+
+# Render deterministic Light & Dark PNG snapshots headlessly
+cargo build --bin hashi
+./target/debug/hashi --snap light.png --scene light --size 1280x800 --scale 2 --settle
+./target/debug/hashi --snap dark.png  --scene dark  --size 1280x800 --scale 2 --settle
+```
+
+### License
+
+MIT — see [LICENSE](LICENSE).
