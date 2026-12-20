@@ -56,7 +56,16 @@
 
 ## Download
 
-Prebuilt binaries for **macOS (Apple Silicon & Intel)**, **Linux (x86_64)**, and **Windows (x86_64)** are published on the [**Releases**](https://github.com/JustKatze/hashi/releases) page.
+Prebuilt installers and binaries are published on the [**Releases**](https://github.com/JustKatze/hashi/releases) page:
+
+| Platform | Package |
+| :--- | :--- |
+| **macOS** (Apple Silicon & Intel) | `.pkg` Installer & `.dmg` (`Hashi.app`) |
+| **Windows** (x64) | Standalone `.exe` & portable `.zip` |
+| **Arch Linux** (x64) | `.pkg.tar.zst` (`sudo pacman -U hashi-*.pkg.tar.zst`) |
+| **Fedora / RHEL / openSUSE** (x64) | `.rpm` (`sudo dnf install ./hashi-*.rpm`) |
+| **Ubuntu / Debian** (x64) | `.deb` (`sudo apt install ./hashi-*.deb`) |
+| **Linux (Universal)** (x64) | `.tar.gz` |
 
 ---
 

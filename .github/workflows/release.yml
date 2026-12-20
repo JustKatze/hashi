@@ -23,32 +23,28 @@ jobs:
           - os: ubuntu-latest
             target: x86_64-unknown-linux-gnu
             artifact: linux-x64
-            ext: ""
-            archive: tar.gz
-          - os: macos-14
+            kind: linux
+          - os: macos-latest
             target: aarch64-apple-darwin
             artifact: macos-arm64
-            ext: ""
-            archive: tar.gz
-          - os: macos-14
+            kind: macos
+          - os: macos-latest
             target: x86_64-apple-darwin
             artifact: macos-x64
-            ext: ""
-            archive: tar.gz
+            kind: macos
           - os: windows-latest
             target: x86_64-pc-windows-msvc
             artifact: windows-x64
-            ext: ".exe"
-            archive: zip
+            kind: windows
 
     steps:
       - uses: actions/checkout@v4
 
-      - name: Install Linux runtime libraries for Rune
+      - name: Install Linux runtime & packaging tools
         if: runner.os == 'Linux'
         run: |
           sudo apt-get update
-          sudo apt-get install -y libxkbcommon0 libwayland-client0 libxkbcommon-x11-0 mesa-vulkan-drivers
+          sudo apt-get install -y libxkbcommon0 libwayland-client0 libxkbcommon-x11-0 mesa-vulkan-drivers rpm zstd
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
@@ -63,36 +59,183 @@ jobs:
       - name: Build release binary
         run: cargo build --release --bin hashi --target ${{ matrix.target }}
 
-      - name: Package Unix tarball
-        if: matrix.archive == 'tar.gz'
+      - name: Package Linux (.tar.gz + .deb + .rpm + Arch .pkg.tar.zst)
+        if: matrix.kind == 'linux'
         shell: bash
         run: |
-          TAG="${GITHUB_REF_NAME:-dev}"
+          set -euo pipefail
+          TAG="${GITHUB_REF_NAME:-v0.1.0}"
+          VER="${TAG#v}"
+          mkdir -p out
+
+          # 1. Universal Tarball
           STAGE="hashi-${TAG}-${{ matrix.artifact }}"
           mkdir -p "$STAGE"
           cp "target/${{ matrix.target }}/release/hashi" "$STAGE/hashi"
-          cp README.md LICENSE "$STAGE/" 2>/dev/null || cp README.md "$STAGE/"
-          tar -czf "${STAGE}.tar.gz" "$STAGE"
+          cp README.md LICENSE "$STAGE/"
+          tar -czf "out/${STAGE}.tar.gz" "$STAGE"
 
-      - name: Package Windows zip
-        if: matrix.archive == 'zip'
+          # Shared Linux root layout
+          ROOT="linux-root"
+          mkdir -p "$ROOT/usr/bin" "$ROOT/usr/share/applications" "$ROOT/usr/share/icons/hicolor/512x512/apps"
+          cp "target/${{ matrix.target }}/release/hashi" "$ROOT/usr/bin/hashi"
+          chmod 755 "$ROOT/usr/bin/hashi"
+          cp assets/logo-squircle.png "$ROOT/usr/share/icons/hicolor/512x512/apps/hashi.png"
+          printf '%s\n' \
+            '[Desktop Entry]' \
+            'Name=Hashi' \
+            'Comment=SFTP, FTP and FTPS Client' \
+            'Exec=/usr/bin/hashi' \
+            'Icon=hashi' \
+            'Terminal=false' \
+            'Type=Application' \
+            'Categories=Network;FileTransfer;Development;' \
+            > "$ROOT/usr/share/applications/hashi.desktop"
+
+          # 2. Debian / Ubuntu (.deb)
+          DEB="deb-root"
+          mkdir -p "$DEB/DEBIAN"
+          cp -a "$ROOT/usr" "$DEB/usr"
+          printf '%s\n' \
+            'Package: hashi' \
+            "Version: ${VER}" \
+            'Section: net' \
+            'Priority: optional' \
+            'Architecture: amd64' \
+            'Depends: libxkbcommon0, libwayland-client0' \
+            'Maintainer: Hashi Contributors' \
+            'Description: Cross-platform SFTP, FTP, and FTPS client built with Rust and Rune' \
+            > "$DEB/DEBIAN/control"
+          dpkg-deb --build "$DEB" "out/hashi-${TAG}-linux-amd64.deb"
+
+          # 3. Fedora / RHEL / openSUSE (.rpm)
+          RPM_TOP="$PWD/rpmbuild"
+          mkdir -p "$RPM_TOP"/{BUILD,RPMS,SOURCES,SPECS,SRPMS}
+          printf '%s\n' \
+            'Name: hashi' \
+            "Version: ${VER}" \
+            'Release: 1' \
+            'Summary: Cross-platform SFTP, FTP, and FTPS client built with Rust and Rune' \
+            'License: MIT' \
+            'Requires: libxkbcommon, wayland-client' \
+            '' \
+            '%description' \
+            'Fast, minimalist SFTP, FTP, and FTPS client built with Rust and Rune.' \
+            '' \
+            '%install' \
+            "cp -a $PWD/$ROOT/usr %{buildroot}/usr" \
+            '' \
+            '%files' \
+            '/usr/bin/hashi' \
+            '/usr/share/applications/hashi.desktop' \
+            '/usr/share/icons/hicolor/512x512/apps/hashi.png' \
+            > "$RPM_TOP/SPECS/hashi.spec"
+          rpmbuild --define "_topdir $RPM_TOP" --target x86_64 -bb "$RPM_TOP/SPECS/hashi.spec"
+          cp "$RPM_TOP/RPMS/x86_64/"*.rpm "out/hashi-${TAG}-linux-x86_64.rpm"
+
+          # 4. Arch Linux (.pkg.tar.zst)
+          ARCH="arch-root"
+          mkdir -p "$ARCH"
+          cp -a "$ROOT/usr" "$ARCH/usr"
+          SIZE_BYTES=$(du -sb "$ARCH/usr" | awk '{print $1}')
+          BUILD_DATE=$(date +%s)
+          printf '%s\n' \
+            'pkgname = hashi' \
+            'pkgbase = hashi' \
+            "pkgver = ${VER}-1" \
+            'pkgdesc = Cross-platform SFTP, FTP, and FTPS client built with Rust and Rune' \
+            'url = https://github.com/JustKatze/hashi' \
+            "builddate = ${BUILD_DATE}" \
+            'packager = Hashi Contributors' \
+            "size = ${SIZE_BYTES}" \
+            'arch = x86_64' \
+            'license = MIT' \
+            'depend = libxkbcommon' \
+            'depend = wayland' \
+            > "$ARCH/.PKGINFO"
+          tar --zstd -C "$ARCH" -cf "out/hashi-${TAG}-linux-x86_64.pkg.tar.zst" .PKGINFO usr
+
+      - name: Package macOS (.pkg + .dmg)
+        if: matrix.kind == 'macos'
+        shell: bash
+        run: |
+          set -euo pipefail
+          TAG="${GITHUB_REF_NAME:-v0.1.0}"
+          VER="${TAG#v}"
+          mkdir -p out
+
+          # Build AppIcon.icns from assets/logo-squircle.png
+          ICONSET="Hashi.iconset"
+          mkdir -p "$ICONSET"
+          for sz in 16 32 128 256 512; do
+            sips -z $sz $sz assets/logo-squircle.png --out "$ICONSET/icon_${sz}x${sz}.png" >/dev/null
+            sz2=$((sz * 2))
+            sips -z $sz2 $sz2 assets/logo-squircle.png --out "$ICONSET/icon_${sz}x${sz}@2x.png" >/dev/null
+          done
+          iconutil -c icns "$ICONSET" -o AppIcon.icns
+
+          # Assemble Hashi.app bundle
+          APP="Hashi.app"
+          mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
+          cp "target/${{ matrix.target }}/release/hashi" "$APP/Contents/MacOS/hashi"
+          chmod +x "$APP/Contents/MacOS/hashi"
+          cp AppIcon.icns "$APP/Contents/Resources/AppIcon.icns"
+          printf '%s\n' \
+            '<?xml version="1.0" encoding="UTF-8"?>' \
+            '<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">' \
+            '<plist version="1.0">' \
+            '<dict>' \
+            '  <key>CFBundleName</key><string>Hashi</string>' \
+            '  <key>CFBundleDisplayName</key><string>Hashi</string>' \
+            '  <key>CFBundleIdentifier</key><string>io.hashi.app</string>' \
+            "  <key>CFBundleVersion</key><string>${VER}</string>" \
+            "  <key>CFBundleShortVersionString</key><string>${VER}</string>" \
+            '  <key>CFBundleExecutable</key><string>hashi</string>' \
+            '  <key>CFBundleIconFile</key><string>AppIcon</string>' \
+            '  <key>CFBundlePackageType</key><string>APPL</string>' \
+            '  <key>NSHighResolutionCapable</key><true/>' \
+            '</dict>' \
+            '</plist>' \
+            > "$APP/Contents/Info.plist"
+
+          # 1. Native .pkg installer
+          pkgbuild \
+            --component "$APP" \
+            --install-location /Applications \
+            --identifier io.hashi.app \
+            --version "${VER}" \
+            "out/hashi-${TAG}-${{ matrix.artifact }}.pkg"
+
+          # 2. Drag-and-drop .dmg
+          mkdir -p dmg-stage
+          cp -R "$APP" dmg-stage/
+          ln -s /Applications dmg-stage/Applications
+          hdiutil create -volname "Hashi ${TAG}" -srcfolder dmg-stage -ov -format UDZO \
+            "out/hashi-${TAG}-${{ matrix.artifact }}.dmg"
+
+      - name: Package Windows (.exe + .zip)
+        if: matrix.kind == 'windows'
         shell: pwsh
         run: |
-          $tag = if ($env:GITHUB_REF_NAME) { $env:GITHUB_REF_NAME } else { "dev" }
+          $tag = if ($env:GITHUB_REF_NAME) { $env:GITHUB_REF_NAME } else { "v0.1.0" }
+          New-Item -ItemType Directory -Force -Path out | Out-Null
+
+          # 1. Direct standalone .exe
+          Copy-Item "target/${{ matrix.target }}/release/hashi.exe" "out/hashi-$tag-${{ matrix.artifact }}.exe"
+
+          # 2. Portable .zip
           $stage = "hashi-$tag-${{ matrix.artifact }}"
           New-Item -ItemType Directory -Force -Path $stage | Out-Null
           Copy-Item "target/${{ matrix.target }}/release/hashi.exe" "$stage/hashi.exe"
           Copy-Item "README.md" "$stage/README.md"
-          if (Test-Path "LICENSE") { Copy-Item "LICENSE" "$stage/LICENSE" }
-          Compress-Archive -Path "$stage/*" -DestinationPath "$stage.zip" -Force
+          Copy-Item "LICENSE" "$stage/LICENSE"
+          Compress-Archive -Path "$stage/*" -DestinationPath "out/$stage.zip" -Force
 
-      - name: Upload release artifact
+      - name: Upload release artifacts
         uses: actions/upload-artifact@v4
         with:
           name: hashi-${{ matrix.artifact }}
-          path: |
-            hashi-*.tar.gz
-            hashi-*.zip
+          path: out/*
 
   publish:
     name: Publish GitHub Release
