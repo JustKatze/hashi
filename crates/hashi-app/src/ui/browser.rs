@@ -1,10 +1,10 @@
 //! Dual-pane file browser: Local card, center transfer action buttons, Remote card.
 
-use hashi_core::{FileEntry, SortField, format_date_de, format_size_de};
-use rune::{Align, Cursor, El, ScrollSpec, col, el, icon, row, text};
+use hashi_core::{FileEntry, SortField, format_date_de, format_size_de, local_fs::breadcrumb_segments};
+use rune::{Align, Cursor, El, Key, KeyEvent, ScrollSpec, Tx, col, el, icon, row, text};
 
 use crate::icons;
-use crate::state::{HashiState, UiAction, breadcrumb_segments};
+use crate::state::{ActiveDialog, HashiState, UiAction};
 use crate::theme::{HashiTheme, typo};
 
 pub fn browser(s: &HashiState, t: HashiTheme) -> El {
@@ -152,9 +152,59 @@ fn center_actions(s: &HashiState, t: HashiTheme) -> El {
         .child(autosync_btn)
 }
 
+/// Buttons that act on the pane's folder or its selected entry.
+fn pane_tools(s: &HashiState, t: HashiTheme, is_remote: bool) -> El {
+    let tool = |key: &'static str, label: &'static str, ic: &'static rune::Icon, enabled: bool| {
+        let button = el()
+            .key(format!("{}-{key}", if is_remote { "remote" } else { "local" }))
+            .role("button")
+            .label(label)
+            .help(label)
+            .size(24.0, 24.0)
+            .radius(5.0)
+            .center()
+            .disabled(!enabled)
+            .child(icon(ic, 13.0).color(if enabled {
+                t.text_secondary
+            } else {
+                t.text_muted.alpha(0.45)
+            }));
+        if enabled {
+            button.focusable(true).cursor(Cursor::Pointer).hover(t.hover)
+        } else {
+            button
+        }
+    };
+    let usable = !is_remote || s.session.is_some();
+    let selected = usable && s.selected_entry(is_remote).is_some();
+
+    let mut tools = row()
+        .gap(2.0)
+        .center_y()
+        .child(
+            tool("new-folder", "Neuer Ordner", &icons::FOLDER_PLUS, usable).on_press(
+                move |s: &mut HashiState| s.open_dialog(ActiveDialog::NewFolder { is_remote }, ""),
+            ),
+        )
+        .child(
+            tool("rename", "Umbenennen (F2)", &icons::PENCIL, selected)
+                .on_press(move |s: &mut HashiState| s.ask_rename(is_remote)),
+        );
+    if is_remote {
+        tools = tools.child(
+            tool("chmod", "Rechte ändern", &icons::LOCK, selected)
+                .on_press(|s: &mut HashiState| s.ask_chmod()),
+        );
+    }
+    tools.child(
+        tool("delete", "Löschen (Entf)", &icons::TRASH, selected)
+            .on_press(move |s: &mut HashiState| s.ask_delete(is_remote)),
+    )
+}
+
 #[allow(clippy::too_many_arguments)]
 fn file_pane(
-    _s: &HashiState,
+    s: &HashiState,
     t: HashiTheme,
     is_remote: bool,
     key: &'static str,
@@ -180,7 +230,8 @@ fn file_pane(
                 .center()
                 .radius(10.0)
                 .fill(t.green_badge_bg)
-                .child(text(badge_text).font(typo::BADGE).color(t.green_badge_fg)),
+                .max_w(140.0)
+                .child(text(badge_text).font(typo::BADGE).color(t.green_badge_fg).truncate()),
         );
     }
 
@@ -189,11 +240,22 @@ fn file_pane(
         .w_full()
         .h(40.0)
         .px(16.0)
+        .gap(10.0)
         .center_y()
-        .justify_between()
         .border_sides([0.0, 0.0, t.hair, 0.0], t.divider)
-        .child(left_hdr)
-        .child(text(summary.to_string()).font(typo::CAPTION).color(t.text_muted));
+        .child(left_hdr.shrink_by(0.0))
+        .child(
+            // Gives way first when the pane is narrow.
+            el().grow(1.0).min_w(0.0).child(
+                text(summary.to_string())
+                    .w_full()
+                    .font(typo::CAPTION)
+                    .color(t.text_muted)
+                    .align(rune::Align::End)
+                    .truncate(),
+            ),
+        )
+        .child(pane_tools(s, t, is_remote).shrink_by(0.0));
 
     // Breadcrumbs
     let segs = breadcrumb_segments(path);
@@ -283,7 +345,7 @@ fn file_pane(
                 .py(28.0)
                 .center()
                 .child(
-                    text(if is_remote {
+                    text(if is_remote && s.session.is_none() {
                         "Nicht verbunden"
                     } else {
                         "Ordner ist leer"
@@ -357,7 +419,7 @@ fn file_pane(
                             text(entry.name.clone())
                                 .font(typo::BODY)
                                 .color(t.text_primary)
-                                .single_line(),
+                                .truncate(),
                         ),
                 )
                 .child(
@@ -412,6 +474,15 @@ fn file_pane(
         .border(t.hair, t.border)
         .shadow(1.0, 4.0, t.shadow_soft)
         .clip_rounded(10.0)
+        .on_key(move |s: &mut HashiState, ev: &KeyEvent, _: &mut Tx| {
+            match ev.key {
+                Key::Delete => s.ask_delete(is_remote),
+                Key::Function(2) => s.ask_rename(is_remote),
+                Key::Function(5) => s.push_action(UiAction::RefreshBoth),
+                _ => return false,
+            }
+            true
+        })
         .child(pane_header)
         .child(crumbs)
         .child(col_hdr)

@@ -11,13 +11,18 @@ pub enum HashiError {
     Connection(String),
     #[error("Authentication failed: {0}")]
     Auth(String),
+    /// The server key is unknown, or (`previously_known` is set) differs from the trusted one.
     #[error("Host key not trusted: {fingerprint}")]
     UntrustedHostKey {
         host: String,
         port: u16,
         algorithm: String,
         fingerprint: String,
+        previously_known: Option<String>,
     },
+    /// The key file is encrypted. `wrong` is set when a supplied passphrase did not unlock it.
+    #[error("Passphrase required for {path}")]
+    PassphraseRequired { path: String, wrong: bool },
     #[error("Protocol error: {0}")]
     Protocol(String),
     #[error("Not connected")]
@@ -146,6 +151,20 @@ impl AuthMethod {
     }
 }
 
+impl AuthMethod {
+    /// The same method without passwords or passphrases, as it may be written to disk.
+    pub fn without_secrets(&self) -> Self {
+        match self {
+            AuthMethod::KeyFile { path, .. } => AuthMethod::KeyFile {
+                path: path.clone(),
+                passphrase: None,
+            },
+            AuthMethod::Password(_) => AuthMethod::Password(String::new()),
+            agent @ AuthMethod::Agent { .. } => agent.clone(),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ConnectionStatus {
     Connected,
@@ -195,6 +214,17 @@ pub struct FileEntry {
     pub modified: Option<DateTime<Utc>>,
     pub permissions: Option<String>,
     pub mode: Option<u32>,
+}
+
+/// What a remote path currently is; `None` from [`crate::RemoteClient::stat`] means it is absent.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RemoteStat {
+    pub is_dir: bool,
+    pub is_symlink: bool,
+    pub size: u64,
+    pub mode: Option<u32>,
+    /// `(uid, gid)` when the protocol reports numeric owners (SFTP).
+    pub owner: Option<(u32, u32)>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -317,11 +347,25 @@ pub struct SessionInfo {
     pub protocol: Protocol,
     pub host: String,
     pub port: u16,
+    pub username: String,
     pub cipher: String,
     pub fingerprint: String,
     pub host_key_trusted: bool,
     pub connected_at: DateTime<Utc>,
     pub latency_ms: Option<u32>,
+}
+
+impl SessionInfo {
+    /// Identifies the account on the server, so work can't resume against another one.
+    pub fn endpoint(&self) -> String {
+        format!(
+            "{}://{}@{}:{}",
+            self.protocol.label(),
+            self.username,
+            self.host.to_ascii_lowercase(),
+            self.port
+        )
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

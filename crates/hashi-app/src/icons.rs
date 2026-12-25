@@ -128,3 +128,21 @@ pub static HASHI_MARK: Icon = Icon {
     view: 32.0,
     body: r#"<path d="M7.5 18.5C11 11.5 21 11.5 24.5 18.5" fill="none" stroke="currentColor" stroke-width="3.2" stroke-linecap="round"/><circle cx="7.5" cy="18.5" r="2.9" fill="currentColor"/><circle cx="24.5" cy="18.5" r="2.9" fill="currentColor"/><path d="M8.5 24.2c1.8-1.6 3.5-1.6 5.2 0s3.4 1.6 5.1 0 3.4-1.6 5.1 0" fill="none" stroke="currentColor" stroke-opacity="0.82" stroke-width="2.1" stroke-linecap="round"/>"#,
 };
+
+pub static TRASH: Icon = Icon {
+    name: "trash",
+    view: 16.0,
+    body: r#"<path d="M2.75 4.25h10.5M6.25 4.25V2.75h3.5v1.5M4 4.25l.6 9h6.8l.6-9M6.75 7v3.75M9.25 7v3.75" fill="none" stroke="currentColor" stroke-width="1.3" stroke-linecap="round" stroke-linejoin="round"/>"#,
+};
+
+pub static PENCIL: Icon = Icon {
+    name: "pencil",
+    view: 16.0,
+    body: r#"<path d="M10.75 2.75l2.5 2.5-7.75 7.75-3 .5.5-3 7.75-7.75zM9.25 4.25l2.5 2.5" fill="none" stroke="currentColor" stroke-width="1.3" stroke-linecap="round" stroke-linejoin="round"/>"#,
+};
+
+pub static LOCK: Icon = Icon {
+    name: "lock",
+    view: 16.0,
+    body: r#"<rect x="3.25" y="7" width="9.5" height="6.5" rx="1.4" fill="none" stroke="currentColor" stroke-width="1.3"/><path d="M5.25 7V5a2.75 2.75 0 0 1 5.5 0v2" fill="none" stroke="currentColor" stroke-width="1.3" stroke-linecap="round"/>"#,
+};

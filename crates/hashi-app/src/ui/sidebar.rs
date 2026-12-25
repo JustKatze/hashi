@@ -4,7 +4,7 @@ use hashi_core::{ConnectionStatus, format_duration_hms, short_fingerprint};
 use rune::{Cursor, El, ScrollSpec, col, el, icon, row, text};
 
 use crate::icons;
-use crate::state::{ActiveDialog, HashiState, text_edit};
+use crate::state::{ActiveDialog, HashiState};
 use crate::theme::{HashiTheme, typo};
 
 pub fn sidebar(s: &HashiState, t: HashiTheme) -> El {
@@ -26,7 +26,7 @@ pub fn sidebar(s: &HashiState, t: HashiTheme) -> El {
                         .color(t.text_secondary),
                 )
                 .child(
-                    text("接続")
+                    text("連結")
                         .font(typo::CAPTION)
                         .color(t.text_secondary),
                 ),
@@ -45,8 +45,7 @@ pub fn sidebar(s: &HashiState, t: HashiTheme) -> El {
                 .hover(t.hover)
                 .center()
                 .on_press(|s: &mut HashiState| {
-                    s.dialog_input = text_edit("");
-                    s.active_dialog = Some(ActiveDialog::NewProfile);
+                    s.open_dialog(ActiveDialog::NewProfile, "");
                 })
                 .child(icon(&icons::PLUS, 12.0).color(t.text_secondary)),
         );
@@ -113,18 +112,37 @@ pub fn sidebar(s: &HashiState, t: HashiTheme) -> El {
                             text(profile.name.clone())
                                 .font(if is_active { typo::BODY_MEDIUM } else { typo::BODY })
                                 .color(t.text_primary)
-                                .single_line(),
+                                .truncate(),
                         )
                         .child(
                             text(profile.host.clone())
                                 .font(typo::MONO_XS)
                                 .color(t.text_muted)
-                                .single_line(),
+                                .truncate(),
                         ),
                 );
 
             if is_active {
+                let dialog = ActiveDialog::DeleteProfile {
+                    id: profile.id.clone(),
+                    name: profile.name.clone(),
+                };
                 item = item
+                    .child(
+                        el().key("delete-profile-btn")
+                            .role("button")
+                            .label("Profil löschen")
+                            .help("Profil löschen")
+                            .focusable(true)
+                            .cursor(Cursor::Pointer)
+                            .size(22.0, 22.0)
+                            .radius(5.0)
+                            .shrink_by(0.0)
+                            .hover(t.hover)
+                            .center()
+                            .on_press(move |s: &mut HashiState| s.open_dialog(dialog.clone(), ""))
+                            .child(icon(&icons::TRASH, 12.0).color(t.text_muted)),
+                    )
                     .fill(t.surface)
                     .border(t.hair, t.border)
                     .shadow(1.0, 3.0, t.shadow);

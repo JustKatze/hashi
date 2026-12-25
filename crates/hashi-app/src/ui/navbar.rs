@@ -3,7 +3,7 @@
 use rune::{ColorScheme, Cursor, El, col, el, icon, row, text};
 
 use crate::icons;
-use crate::state::{ActiveDialog, HashiState, UiAction, text_edit};
+use crate::state::{ActiveDialog, HashiState, UiAction};
 use crate::theme::{HashiTheme, typo};
 
 pub fn navbar(s: &HashiState, t: HashiTheme, maximized: bool) -> El {
@@ -72,8 +72,7 @@ pub fn navbar(s: &HashiState, t: HashiTheme, maximized: bool) -> El {
             &icons::FOLDER_PLUS,
             false,
             |s| {
-                s.dialog_input = text_edit("");
-                s.active_dialog = Some(ActiveDialog::NewFolder { is_remote: true });
+                s.open_dialog(ActiveDialog::NewFolder { is_remote: true }, "");
             },
         ))
         .child(

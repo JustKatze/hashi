@@ -126,7 +126,7 @@ pub fn parent_path(path: &str) -> Option<String> {
             return None;
         }
         return match rest.rfind(['/', '\\']) {
-            Some(idx) => Some(format!("~/{}", &rest[..idx].replace('\\', "/"))),
+            Some(idx) => Some(format!("~/{}", rest[..idx].replace('\\', "/"))),
             None => Some("~".to_string()),
         };
     }
@@ -160,6 +160,29 @@ pub fn parent_path(path: &str) -> Option<String> {
 
     let stripped = trimmed.trim_end_matches(['/', '\\']);
     stripped.rfind(['/', '\\']).map(|idx| stripped[..idx].to_string())
+}
+
+/// Whether a file name reported by a server is a single, ordinary path component.
+///
+/// Names come from the other side of the connection, so `../../.bashrc` or `/etc/passwd` must
+/// never reach a local path join.
+pub fn is_plain_name(name: &str) -> bool {
+    !name.is_empty() && name != "." && name != ".." && !name.contains(['/', '\0'])
+}
+
+/// Joins a server-supplied `name` to `dir`, refusing anything that would leave `dir`.
+pub fn safe_join(dir: &Path, name: &str) -> Result<PathBuf> {
+    let mut components = Path::new(name).components();
+    let single = matches!(
+        (components.next(), components.next()),
+        (Some(std::path::Component::Normal(part)), None) if part == name
+    );
+    // `:` starts a drive prefix or an alternate data stream on Windows.
+    let platform_ok = !cfg!(windows) || !name.contains(['\\', ':']);
+    if !is_plain_name(name) || !single || !platform_ok {
+        return Err(HashiError::Protocol(format!("Unzulässiger Dateiname: {name:?}")));
+    }
+    Ok(dir.join(name))
 }
 
 /// Lists directory contents on the local filesystem.
@@ -270,6 +293,16 @@ fn is_windows_drive_root(path: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn safe_join_rejects_names_that_leave_the_directory() {
+        let dir = Path::new("/home/user/downloads");
+        assert_eq!(safe_join(dir, "a b.txt").unwrap(), dir.join("a b.txt"));
+        assert_eq!(safe_join(dir, "..hidden").unwrap(), dir.join("..hidden"));
+        for bad in ["", ".", "..", "../x", "../../.bashrc", "/etc/passwd", "a/b", "a/", "x\0y"] {
+            assert!(safe_join(dir, bad).is_err(), "{bad:?} was accepted");
+        }
+    }
     use tempfile::TempDir;
 
     #[test]

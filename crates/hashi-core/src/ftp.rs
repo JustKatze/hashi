@@ -1,102 +1,220 @@
+use std::future::Future;
 use std::path::Path;
-use std::sync::atomic::Ordering;
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
-use chrono::{DateTime, NaiveDate, NaiveDateTime, NaiveTime, Utc};
+use chrono::{DateTime, Datelike, NaiveDate, NaiveDateTime, NaiveTime, Utc};
 use rustls::{ClientConfig, RootCertStore};
 use suppaftp::tokio::{AsyncRustlsConnector, AsyncRustlsFtpStream};
+use suppaftp::{FtpError, FtpResult, Status};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::sync::Mutex;
+use tokio::sync::{Mutex, Notify};
 
-use crate::client::{CancelFlag, ProgressCallback, RemoteClient};
+use crate::client::{
+    connect_step, join_remote_path, transfer_step, CancelFlag, ProgressCallback, RemoteClient,
+    STALL_TIMEOUT,
+};
+use crate::local_fs::is_plain_name;
 use crate::model::{
-    AuthMethod, ConnectionProfile, FileEntry, HashiError, Result, SessionInfo,
+    AuthMethod, ConnectionProfile, FileEntry, HashiError, RemoteStat, Result, SessionInfo,
 };
 
 const CHUNK_SIZE: usize = 64 * 1024;
 
+/// Each symlink in a listing costs a round trip to resolve; beyond this they stay files.
+const MAX_LINK_PROBES: usize = 64;
+
+/// A logged-in control connection.
+type Session = AsyncRustlsFtpStream;
+
+/// Everything needed to open another connection to the same server.
+struct Login {
+    host: String,
+    port: u16,
+    username: String,
+    password: String,
+    use_ftps: bool,
+}
+
+impl Login {
+    async fn open(&self) -> Result<Session> {
+        connect_step(async {
+            let mut ftp = Session::connect((self.host.as_str(), self.port))
+                .await
+                .map_err(|e| HashiError::Connection(e.to_string()))?;
+
+            if self.use_ftps {
+                let mut roots = RootCertStore::empty();
+                roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+                // Deprecated for lacking post-quantum key exchange; the alternative, aws-lc, would
+                // add a C toolchain to the build.
+                #[allow(deprecated)]
+                let provider = Arc::new(rustls::crypto::ring::default_provider());
+                let tls_cfg = ClientConfig::builder_with_provider(provider)
+                    .with_safe_default_protocol_versions()
+                    .map_err(|e| HashiError::Connection(format!("TLS config error: {e}")))?
+                    .with_root_certificates(roots)
+                    .with_no_client_auth();
+                let connector =
+                    AsyncRustlsConnector::from(tokio_rustls::TlsConnector::from(Arc::new(tls_cfg)));
+                ftp = ftp
+                    .into_secure(connector, &self.host)
+                    .await
+                    .map_err(|e| HashiError::Connection(format!("FTPS handshake failed: {e}")))?;
+            }
+
+            ftp.login(self.username.as_str(), self.password.as_str())
+                .await
+                .map_err(|e| match e {
+                    FtpError::UnexpectedResponse(_) => HashiError::Auth(e.to_string()),
+                    e => HashiError::Connection(e.to_string()),
+                })?;
+            ftp.transfer_type(suppaftp::types::FileType::Binary)
+                .await
+                .map_err(ftp_error)?;
+            Ok(ftp)
+        })
+        .await
+    }
+}
+
+/// Connections used for transfers. FTP carries one command at a time per connection, so every
+/// parallel transfer needs its own.
+#[derive(Default)]
+struct Pool {
+    idle: Vec<Session>,
+    in_use: usize,
+}
+
 /// Pure-Rust FTP and explicit FTPS client backed by `suppaftp` and `rustls`.
 pub struct FtpClient {
-    stream: Arc<Mutex<AsyncRustlsFtpStream>>,
+    login: Login,
+    /// Reserved for browsing, so listing a directory never waits for a transfer. `None` after a
+    /// failure that may have left the connection out of step; the next command reconnects.
+    control: Mutex<Option<Session>>,
+    pool: std::sync::Mutex<Pool>,
+    released: Notify,
     session: SessionInfo,
+}
+
+/// Counts a transfer connection as used until it is dropped, even if the transfer is aborted.
+struct Lease<'a>(&'a FtpClient);
+
+impl Drop for Lease<'_> {
+    fn drop(&mut self) {
+        self.0.pool.lock().unwrap().in_use -= 1;
+        self.0.released.notify_waiters();
+    }
 }
 
 impl FtpClient {
     pub async fn connect(profile: &ConnectionProfile, use_ftps: bool) -> Result<Self> {
-        let addr = format!("{}:{}", profile.host, profile.port);
+        let AuthMethod::Password(password) = &profile.auth else {
+            return Err(HashiError::Auth(
+                "FTP/FTPS benötigt eine Anmeldung mit Passwort".to_string(),
+            ));
+        };
+        let login = Login {
+            host: profile.host.clone(),
+            port: profile.port,
+            username: if profile.username.is_empty() {
+                "anonymous".to_string()
+            } else {
+                profile.username.clone()
+            },
+            password: password.clone(),
+            use_ftps,
+        };
+
         let connect_start = Instant::now();
-
-        let mut ftp = AsyncRustlsFtpStream::connect(&addr)
-            .await
-            .map_err(|e| HashiError::Connection(e.to_string()))?;
-
-        let cipher = if use_ftps {
-            let mut roots = RootCertStore::empty();
-            roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
-            let provider = Arc::new(rustls::crypto::ring::default_provider());
-            let tls_cfg = ClientConfig::builder_with_provider(provider)
-                .with_safe_default_protocol_versions()
-                .map_err(|e| HashiError::Connection(format!("TLS config error: {e}")))?
-                .with_root_certificates(roots)
-                .with_no_client_auth();
-            let tls_connector = tokio_rustls::TlsConnector::from(Arc::new(tls_cfg));
-            let connector = AsyncRustlsConnector::from(tls_connector);
-            ftp = ftp
-                .into_secure(connector, &profile.host)
-                .await
-                .map_err(|e| HashiError::Connection(format!("FTPS handshake failed: {e}")))?;
-            "TLS (rustls)".to_string()
-        } else {
-            "Plaintext".to_string()
-        };
-
-        let password = match &profile.auth {
-            AuthMethod::Password(pw) => pw.as_str(),
-            AuthMethod::KeyFile { .. } | AuthMethod::Agent { .. } => {
-                return Err(HashiError::Auth(
-                    "FTP/FTPS requires password authentication".to_string(),
-                ));
-            }
-        };
-
-        let username = if profile.username.is_empty() {
-            "anonymous"
-        } else {
-            profile.username.as_str()
-        };
-
-        ftp.login(username, password)
-            .await
-            .map_err(|e| HashiError::Auth(e.to_string()))?;
-
-        let _ = ftp
-            .transfer_type(suppaftp::types::FileType::Binary)
-            .await;
-
+        let control = login.open().await?;
         let latency_ms = connect_start.elapsed().as_millis() as u32;
+
         let session = SessionInfo {
             profile_id: profile.id.clone(),
             profile_name: profile.name.clone(),
             protocol: profile.protocol,
             host: profile.host.clone(),
             port: profile.port,
-            cipher,
-            fingerprint: if use_ftps {
-                "WebPKI".to_string()
-            } else {
-                String::new()
-            },
+            username: login.username.clone(),
+            cipher: if use_ftps { "TLS (rustls)" } else { "Plaintext" }.to_string(),
+            fingerprint: if use_ftps { "WebPKI" } else { "" }.to_string(),
             host_key_trusted: use_ftps,
             connected_at: Utc::now(),
             latency_ms: Some(latency_ms),
         };
 
         Ok(Self {
-            stream: Arc::new(Mutex::new(ftp)),
+            login,
+            control: Mutex::new(Some(control)),
+            pool: std::sync::Mutex::default(),
+            released: Notify::new(),
             session,
         })
+    }
+
+    /// Runs `command` on the browsing connection, reconnecting first if it was lost.
+    async fn with_control<T>(
+        &self,
+        command: impl AsyncFnOnce(&mut Session) -> FtpResult<T>,
+    ) -> Result<T> {
+        let mut slot = self.control.lock().await;
+        // Taken out while in use: if this call is cancelled or fails halfway, the connection is
+        // dropped instead of answering the next command with a stale reply.
+        let mut ftp = match slot.take() {
+            Some(ftp) => ftp,
+            None => self.login.open().await?,
+        };
+        let result = tokio::time::timeout(STALL_TIMEOUT, command(&mut ftp))
+            .await
+            .map_err(|_| HashiError::Connection("Zeitüberschreitung".into()))?;
+        if result.is_ok() || matches!(&result, Err(FtpError::UnexpectedResponse(r)) if r.status != Status::NotAvailable)
+        {
+            *slot = Some(ftp);
+        }
+        result.map_err(ftp_error)
+    }
+
+    /// Takes an idle transfer connection or opens one. If the server allows no more connections,
+    /// waits for a running transfer to finish.
+    async fn transfer_session(&self, cancel: &CancelFlag) -> Result<(Session, Lease<'_>)> {
+        loop {
+            let (idle, others) = {
+                let mut pool = self.pool.lock().unwrap();
+                pool.in_use += 1;
+                (pool.idle.pop(), pool.in_use > 1)
+            };
+            let lease = Lease(self);
+            if let Some(mut ftp) = idle {
+                // The server may have closed it in the meantime.
+                let alive = tokio::time::timeout(Duration::from_secs(5), ftp.noop()).await;
+                if matches!(alive, Ok(Ok(()))) {
+                    return Ok((ftp, lease));
+                }
+                continue;
+            }
+            match self.login.open().await {
+                Ok(ftp) => return Ok((ftp, lease)),
+                Err(err) if !others => return Err(err),
+                Err(err) => tracing::debug!("No further FTP connection: {err}"),
+            }
+            // Returning our own lease wakes `released`, so start waiting only after that.
+            drop(lease);
+            let next = self.released.notified();
+            transfer_step(cancel, async {
+                tokio::select! {
+                    () = next => {}
+                    () = tokio::time::sleep(Duration::from_secs(5)) => {}
+                }
+                Ok(())
+            })
+            .await?;
+        }
+    }
+
+    fn release(&self, ftp: Session) {
+        self.pool.lock().unwrap().idle.push(ftp);
     }
 }
 
@@ -106,134 +224,156 @@ impl RemoteClient for FtpClient {
         self.session.clone()
     }
 
-    async fn list_dir(&self, path: &str) -> Result<Vec<FileEntry>> {
-        let mut ftp = self.stream.lock().await;
-        // Prefer LIST for broad compatibility; try parsing as Unix LIST or MLSD.
-        let lines = ftp
-            .list(Some(path))
-            .await
-            .map_err(|e| HashiError::Protocol(e.to_string()))?;
+    async fn initial_dir(&self) -> Result<String> {
+        self.with_control(async |ftp| ftp.pwd().await).await
+    }
 
-        let mut entries = Vec::new();
-        for line in lines {
-            if let Some(entry) = parse_mlsd_line(path, &line).or_else(|| parse_list_line(path, &line))
-            {
-                if entry.name != "." && entry.name != ".." {
-                    entries.push(entry);
-                }
+    async fn list_dir(&self, path: &str) -> Result<Vec<FileEntry>> {
+        check_path(path)?;
+        let mut slot = self.control.lock().await;
+        let mut ftp = match slot.take() {
+            Some(ftp) => ftp,
+            None => self.login.open().await?,
+        };
+        // A failed LIST leaves `suppaftp` believing the data connection is still open, so the
+        // connection only goes back on success.
+        let lines = tokio::time::timeout(STALL_TIMEOUT, ftp.list(Some(path)))
+            .await
+            .map_err(|_| HashiError::Connection("Zeitüberschreitung".into()))?
+            .map_err(ftp_error)?;
+
+        let mut entries: Vec<FileEntry> = lines
+            .iter()
+            .filter_map(|line| parse_mlsd_line(path, line).or_else(|| parse_list_line(path, line)))
+            .filter(|entry| is_plain_name(&entry.name))
+            .collect();
+
+        // LIST doesn't say what a link points to; entering it does. Paths are always absolute, so
+        // the working directory doesn't matter afterwards.
+        for entry in entries.iter_mut().filter(|e| e.is_symlink).take(MAX_LINK_PROBES) {
+            match ftp.cwd(&entry.path).await {
+                Ok(()) => entry.is_dir = true,
+                Err(FtpError::UnexpectedResponse(_)) => {}
+                Err(err) => return Err(ftp_error(err)),
             }
         }
+        *slot = Some(ftp);
         Ok(entries)
     }
 
-    async fn mkdir(&self, path: &str) -> Result<()> {
-        let mut ftp = self.stream.lock().await;
-        ftp.mkdir(path)
+    async fn stat(&self, path: &str) -> Result<Option<RemoteStat>> {
+        check_path(path)?;
+        let (dir, name) = match path.trim_end_matches('/').rsplit_once('/') {
+            Some((dir, name)) => (if dir.is_empty() { "/" } else { dir }, name),
+            None => {
+                // The root itself.
+                return Ok(Some(RemoteStat {
+                    is_dir: true,
+                    is_symlink: false,
+                    size: 0,
+                    mode: None,
+                    owner: None,
+                }));
+            }
+        };
+        // MLST is one round trip but optional, and doesn't report links reliably; only trust it
+        // to say that something is missing or a directory.
+        if let Ok(line) = self
+            .with_control(async |ftp| ftp.mlst(Some(path)).await)
             .await
-            .map_err(|e| HashiError::Protocol(e.to_string()))
+            && let Some(entry) = parse_mlsd_line(dir, &line)
+            && entry.is_dir
+        {
+            return Ok(Some(remote_stat(&entry)));
+        }
+        let siblings = match self.list_dir(dir).await {
+            Ok(siblings) => siblings,
+            Err(HashiError::Protocol(_)) => return Ok(None),
+            Err(err) => return Err(err),
+        };
+        Ok(siblings.iter().find(|e| e.name == name).map(remote_stat))
+    }
+
+    async fn mkdir(&self, path: &str) -> Result<()> {
+        check_path(path)?;
+        self.with_control(async |ftp| ftp.mkdir(path).await).await
     }
 
     async fn rename(&self, from: &str, to: &str) -> Result<()> {
-        let mut ftp = self.stream.lock().await;
-        ftp.rename(from, to)
+        check_path(from)?;
+        check_path(to)?;
+        self.with_control(async |ftp| ftp.rename(from, to).await)
             .await
-            .map_err(|e| HashiError::Protocol(e.to_string()))
     }
 
     async fn remove_file(&self, path: &str) -> Result<()> {
-        let mut ftp = self.stream.lock().await;
-        ftp.rm(path)
-            .await
-            .map_err(|e| HashiError::Protocol(e.to_string()))
+        check_path(path)?;
+        self.with_control(async |ftp| ftp.rm(path).await).await
     }
 
     async fn remove_dir(&self, path: &str) -> Result<()> {
-        let mut ftp = self.stream.lock().await;
-        ftp.rmdir(path)
-            .await
-            .map_err(|e| HashiError::Protocol(e.to_string()))
+        check_path(path)?;
+        self.with_control(async |ftp| ftp.rmdir(path).await).await
     }
 
     async fn chmod(&self, path: &str, mode: u32) -> Result<()> {
-        let mut ftp = self.stream.lock().await;
+        check_path(path)?;
         let cmd = format!("CHMOD {:o} {path}", mode & 0o777);
-        ftp.site(cmd)
+        self.with_control(async |ftp| ftp.site(cmd).await.map(|_| ()))
             .await
-            .map(|_| ())
-            .map_err(|e| HashiError::Protocol(e.to_string()))
     }
 
-    async fn upload_file(
+    async fn write_remote(
         &self,
         local_path: &Path,
         remote_path: &str,
         progress: ProgressCallback,
         cancel: CancelFlag,
     ) -> Result<u64> {
+        check_path(remote_path)?;
         let mut local = tokio::fs::File::open(local_path).await?;
         let total = local.metadata().await?.len();
 
-        let mut ftp = self.stream.lock().await;
-        let mut data_stream = ftp
-            .put_with_stream(remote_path)
-            .await
-            .map_err(|e| HashiError::Protocol(e.to_string()))?;
+        // On any error below the connection is dropped, which also aborts the transfer.
+        let (mut ftp, _lease) = self.transfer_session(&cancel).await?;
+        let mut data = ftp_step(&cancel, ftp.put_with_stream(remote_path)).await?;
 
         let mut buf = vec![0u8; CHUNK_SIZE];
         let mut transferred = 0u64;
         progress(0, total);
-
         loop {
-            if cancel.load(Ordering::Relaxed) {
-                let _ = ftp.finalize_put_stream(data_stream).await;
-                return Err(HashiError::Cancelled);
-            }
-            let n = local.read(&mut buf).await?;
+            let n = transfer_step(&cancel, local.read(&mut buf)).await?;
             if n == 0 {
                 break;
             }
-            data_stream.write_all(&buf[..n]).await?;
+            transfer_step(&cancel, data.write_all(&buf[..n])).await?;
             transferred += n as u64;
             progress(transferred, total);
         }
-
-        ftp.finalize_put_stream(data_stream)
-            .await
-            .map_err(|e| HashiError::Protocol(e.to_string()))?;
+        ftp_step(&cancel, ftp.finalize_put_stream(data)).await?;
+        self.release(ftp);
         Ok(transferred)
     }
 
-    async fn download_file(
+    async fn read_remote(
         &self,
         remote_path: &str,
         local_path: &Path,
         progress: ProgressCallback,
         cancel: CancelFlag,
     ) -> Result<u64> {
-        if let Some(parent) = local_path.parent() {
-            if !parent.as_os_str().is_empty() {
-                tokio::fs::create_dir_all(parent).await?;
-            }
-        }
+        check_path(remote_path)?;
+        let (mut ftp, _lease) = self.transfer_session(&cancel).await?;
+        // SIZE is optional.
+        let total = ftp_step(&cancel, ftp.size(remote_path)).await.unwrap_or(0) as u64;
+        let mut data = ftp_step(&cancel, ftp.retr_as_stream(remote_path)).await?;
         let mut local = tokio::fs::File::create(local_path).await?;
-
-        let mut ftp = self.stream.lock().await;
-        let total = ftp.size(remote_path).await.unwrap_or(0) as u64;
-        let mut data_stream = ftp
-            .retr_as_stream(remote_path)
-            .await
-            .map_err(|e| HashiError::Protocol(e.to_string()))?;
 
         let mut buf = vec![0u8; CHUNK_SIZE];
         let mut transferred = 0u64;
         progress(0, total);
-
         loop {
-            if cancel.load(Ordering::Relaxed) {
-                let _ = ftp.finalize_retr_stream(data_stream).await;
-                return Err(HashiError::Cancelled);
-            }
-            let n = data_stream.read(&mut buf).await?;
+            let n = transfer_step(&cancel, data.read(&mut buf)).await?;
             if n == 0 {
                 break;
             }
@@ -241,27 +381,64 @@ impl RemoteClient for FtpClient {
             transferred += n as u64;
             progress(transferred, total);
         }
-
         local.flush().await?;
-        ftp.finalize_retr_stream(data_stream)
-            .await
-            .map_err(|e| HashiError::Protocol(e.to_string()))?;
+        // Reports an aborted transfer, which on the data connection looks like a normal end.
+        ftp_step(&cancel, ftp.finalize_retr_stream(data)).await?;
+        self.release(ftp);
         Ok(transferred)
     }
 
     async fn ping_ms(&self) -> Result<u32> {
-        let mut ftp = self.stream.lock().await;
         let start = Instant::now();
-        ftp.noop()
-            .await
-            .map_err(|e| HashiError::Protocol(e.to_string()))?;
+        self.with_control(async |ftp| ftp.noop().await).await?;
         Ok(start.elapsed().as_millis() as u32)
     }
 
     async fn disconnect(&self) -> Result<()> {
-        let mut ftp = self.stream.lock().await;
-        let _ = ftp.quit().await;
+        let control = self.control.lock().await.take();
+        let idle = std::mem::take(&mut self.pool.lock().unwrap().idle);
+        for mut ftp in control.into_iter().chain(idle) {
+            let _ = tokio::time::timeout(Duration::from_secs(2), ftp.quit()).await;
+        }
         Ok(())
+    }
+}
+
+/// [`transfer_step`] for commands on a transfer connection.
+async fn ftp_step<T>(
+    cancel: &CancelFlag,
+    command: impl Future<Output = FtpResult<T>>,
+) -> Result<T> {
+    transfer_step(cancel, async { Ok(command.await) })
+        .await?
+        .map_err(ftp_error)
+}
+
+/// Refusals by the server are protocol errors; everything else means the connection failed.
+fn ftp_error(err: FtpError) -> HashiError {
+    match err {
+        FtpError::UnexpectedResponse(ref r) if r.status != Status::NotAvailable => {
+            HashiError::Protocol(err.to_string().trim_end().to_string())
+        }
+        err => HashiError::Connection(err.to_string()),
+    }
+}
+
+/// A line break in a path would end the command and start another one.
+fn check_path(path: &str) -> Result<()> {
+    if path.contains(['\r', '\n', '\0']) {
+        return Err(HashiError::Protocol(format!("Unzulässiger Pfad: {path:?}")));
+    }
+    Ok(())
+}
+
+fn remote_stat(entry: &FileEntry) -> RemoteStat {
+    RemoteStat {
+        is_dir: entry.is_dir,
+        is_symlink: entry.is_symlink,
+        size: entry.size,
+        mode: entry.mode,
+        owner: None,
     }
 }
 
@@ -273,8 +450,14 @@ pub fn parse_list_line(dir: &str, line: &str) -> Option<FileEntry> {
     }
 
     // Expected: perms links owner group size month day time_or_year name...
-    let mut parts = trimmed.split_whitespace();
-    let perms = parts.next()?;
+    let mut rest = trimmed;
+    let mut next_field = || {
+        let end = rest.find(char::is_whitespace)?;
+        let (field, tail) = rest.split_at(end);
+        rest = tail.trim_start();
+        Some(field)
+    };
+    let perms = next_field()?;
     if perms.len() < 10 {
         return None;
     }
@@ -285,27 +468,27 @@ pub fn parse_list_line(dir: &str, line: &str) -> Option<FileEntry> {
         return None;
     }
 
-    let _links = parts.next()?;
-    let _owner = parts.next()?;
-    let _group = parts.next()?;
-    let size: u64 = parts.next()?.parse().unwrap_or(0);
-    let month = parts.next()?;
-    let day = parts.next()?;
-    let time_or_year = parts.next()?;
+    let _links = next_field()?;
+    let _owner = next_field()?;
+    let _group = next_field()?;
+    let size: u64 = next_field()?.parse().unwrap_or(0);
+    let month = next_field()?;
+    let day = next_field()?;
+    let time_or_year = next_field()?;
 
-    let rest: Vec<&str> = parts.collect();
-    if rest.is_empty() {
+    // The name is everything that's left, including repeated spaces.
+    let raw_name = rest;
+    if raw_name.is_empty() {
         return None;
     }
-    let raw_name = rest.join(" ");
     let name = if is_symlink {
         raw_name
             .split(" -> ")
             .next()
-            .unwrap_or(&raw_name)
+            .unwrap_or(raw_name)
             .to_string()
     } else {
-        raw_name
+        raw_name.to_string()
     };
 
     let mode = parse_unix_perm_mode(&perms[1..10]);
@@ -412,8 +595,12 @@ fn parse_unix_list_date(month: &str, day: &str, time_or_year: &str) -> Option<Da
         let mut hm = time_or_year.split(':');
         let hour: u32 = hm.next()?.parse().ok()?;
         let min: u32 = hm.next()?.parse().ok()?;
-        let year = Utc::now().format("%Y").to_string().parse::<i32>().ok()?;
-        let date = NaiveDate::from_ymd_opt(year, m, d)?;
+        // Without a year the date is within the last months, so a future one is from last year.
+        let today = Utc::now().date_naive();
+        let mut date = NaiveDate::from_ymd_opt(today.year(), m, d)?;
+        if date > today + chrono::Days::new(1) {
+            date = NaiveDate::from_ymd_opt(today.year() - 1, m, d)?;
+        }
         let time = NaiveTime::from_hms_opt(hour, min, 0)?;
         Some(DateTime::<Utc>::from_naive_utc_and_offset(
             NaiveDateTime::new(date, time),
@@ -438,15 +625,6 @@ fn parse_mlsd_time(val: &str) -> Option<DateTime<Utc>> {
     Some(DateTime::<Utc>::from_naive_utc_and_offset(dt, Utc))
 }
 
-fn join_remote_path(dir: &str, name: &str) -> String {
-    let trimmed = dir.trim_end_matches('/');
-    if trimmed.is_empty() {
-        format!("/{name}")
-    } else {
-        format!("{trimmed}/{name}")
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -459,6 +637,9 @@ mod tests {
         assert_eq!(entry.path, "/var/www/assets");
         assert!(entry.is_dir);
         assert_eq!(entry.mode, Some(0o755));
+
+        let spaced = "-rw-r--r-- 1 deploy www 1 Dec 20 2025 two  spaces.txt";
+        assert_eq!(parse_list_line("/", spaced).unwrap().name, "two  spaces.txt");
 
         let file_line = "-rw-r--r-- 1 deploy www 2048 Dec 20 2025 index.html";
         let entry = parse_list_line("/var/www", file_line).unwrap();

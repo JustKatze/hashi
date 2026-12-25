@@ -36,6 +36,22 @@ pub fn statusbar(s: &HashiState, t: HashiTheme) -> El {
                     .color(t.status_muted),
             );
         }
+        if let Some(notice) = &s.status_notice {
+            r = r.child(
+                row()
+                    .key("status-notice")
+                    .min_w(0.0)
+                    .gap(7.0)
+                    .center_y()
+                    .child(el().size(7.0, 7.0).radius(3.5).fill(t.amber).shrink_by(0.0))
+                    .child(
+                        text(notice.clone())
+                            .font(typo::STATUS)
+                            .color(t.status_fg)
+                            .truncate(),
+                    ),
+            );
+        }
         if s.autosync_active {
             let sync_label = if s.autosync_count > 0 {
                 format!("AutoSync · {} synchronisiert", s.autosync_count)
@@ -69,7 +85,12 @@ pub fn statusbar(s: &HashiState, t: HashiTheme) -> El {
             .gap(7.0)
             .center_y()
             .child(el().size(7.0, 7.0).radius(3.5).fill(t.amber))
-            .child(text(notice.clone()).font(typo::STATUS).color(t.status_fg))
+            .child(
+                text(notice.clone())
+                    .font(typo::STATUS)
+                    .color(t.status_fg)
+                    .truncate(),
+            )
     } else {
         row()
             .key("status-left")
@@ -131,6 +152,7 @@ pub fn statusbar(s: &HashiState, t: HashiTheme) -> El {
         .center_y()
         .justify_between()
         .fill(t.status_bg)
-        .child(left)
-        .child(right)
+        .gap(16.0)
+        .child(left.min_w(0.0))
+        .child(right.shrink_by(0.0))
 }
