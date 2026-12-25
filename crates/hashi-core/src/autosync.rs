@@ -7,14 +7,15 @@
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use notify::event::ModifyKind;
 use notify::{Event, EventKind, RecommendedWatcher, RecursiveMode, Watcher};
 use tokio::sync::mpsc;
 
-use crate::client::RemoteClient;
-use crate::model::{HashiError, Result};
+use crate::client::{ensure_remote_dir, RemoteClient, PART_SUFFIX};
+use crate::model::{HashiError, Result, TransferStatus};
 use crate::transfer::TransferManager;
 
 #[derive(Debug, Clone)]
@@ -49,6 +50,7 @@ pub fn default_ignore_patterns() -> Vec<String> {
         ".swo".into(),
         ".tmp".into(),
         "~".into(),
+        PART_SUFFIX.into(),
     ]
 }
 
@@ -116,6 +118,7 @@ impl AutoSyncHandle {
             let debounce = Duration::from_millis(config.debounce_ms.max(100));
             let mut pending_uploads: HashMap<PathBuf, Instant> = HashMap::new();
             let mut pending_deletes: HashMap<PathBuf, Instant> = HashMap::new();
+            let reported = Arc::new(Mutex::new(HashSet::new()));
             let mut created_remote_dirs: HashSet<String> = HashSet::new();
             let mut tick = tokio::time::interval(Duration::from_millis(120));
             tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -129,14 +132,32 @@ impl AutoSyncHandle {
                     maybe_ev = raw_rx.recv() => {
                         let Some(ev) = maybe_ev else { break; };
                         let now = Instant::now();
+                        let appeared = matches!(
+                            ev.kind,
+                            EventKind::Create(_) | EventKind::Modify(ModifyKind::Name(_))
+                        );
                         match ev.kind {
                             EventKind::Create(_) | EventKind::Modify(_) => {
                                 for path in ev.paths {
                                     if should_ignore(&local_root, &path, &config.ignore_patterns) {
                                         continue;
                                     }
-                                    pending_deletes.remove(&path);
-                                    pending_uploads.insert(path, now);
+                                    // A folder that was moved or copied here may only be
+                                    // announced itself, not its contents. Other changes to a
+                                    // folder say nothing about the files in it.
+                                    let files = if !path.is_dir() {
+                                        vec![path]
+                                    } else if appeared {
+                                        files_below(&path, |p| {
+                                            should_ignore(&local_root, p, &config.ignore_patterns)
+                                        })
+                                    } else {
+                                        continue;
+                                    };
+                                    for file in files {
+                                        pending_deletes.remove(&file);
+                                        pending_uploads.insert(file, now);
+                                    }
                                 }
                             }
                             EventKind::Remove(_) if config.propagate_deletes => {
@@ -172,23 +193,44 @@ impl AutoSyncHandle {
                                 continue;
                             };
 
-                            // Ensure remote parent subdirectories exist
+                            // Ensure the remote folder exists
                             if let Some(parent_remote) = remote_parent_dir(&remote_path)
-                                && parent_remote != config.remote_dir.trim_end_matches('/')
                                 && !created_remote_dirs.contains(&parent_remote)
                             {
-                                ensure_remote_dirs(&client, &config.remote_dir, &parent_remote).await;
+                                if let Err(e) = ensure_remote_dir(client.as_ref(), &parent_remote).await {
+                                    let _ = event_tx.send(AutoSyncEvent::Error(format!(
+                                        "AutoSync: Ordner für {rel} fehlt: {e}"
+                                    )));
+                                    continue;
+                                }
                                 created_remote_dirs.insert(parent_remote);
                             }
 
-                            transfer_mgr.enqueue_upload(
+                            let id = transfer_mgr.enqueue_upload(
                                 Arc::clone(&client),
                                 path,
                                 remote_path.clone(),
                             );
-                            let _ = event_tx.send(AutoSyncEvent::SyncedFile {
-                                relative_path: rel,
-                                remote_path,
+                            if !reported.lock().unwrap().insert(id) {
+                                continue; // merged into an upload that is already watched
+                            }
+                            let done = transfer_mgr.completion(id);
+                            let (event_tx, reported) = (event_tx.clone(), Arc::clone(&reported));
+                            tokio::spawn(async move {
+                                let status = done.await;
+                                reported.lock().unwrap().remove(&id);
+                                let _ = match status {
+                                    Ok(TransferStatus::Completed) => {
+                                        event_tx.send(AutoSyncEvent::SyncedFile {
+                                            relative_path: rel,
+                                            remote_path,
+                                        })
+                                    }
+                                    Ok(TransferStatus::Failed(err)) => event_tx.send(
+                                        AutoSyncEvent::Error(format!("AutoSync: {rel}: {err}")),
+                                    ),
+                                    _ => Ok(()),
+                                };
                             });
                         }
 
@@ -246,17 +288,22 @@ impl Drop for AutoSyncHandle {
     }
 }
 
-async fn ensure_remote_dirs(client: &Arc<dyn RemoteClient>, base_remote: &str, target_dir: &str) {
-    let base = base_remote.trim_end_matches('/');
-    let Some(rel) = target_dir.strip_prefix(base) else {
-        return;
-    };
-    let mut acc = base.to_string();
-    for seg in rel.split('/').filter(|s| !s.is_empty()) {
-        acc.push('/');
-        acc.push_str(seg);
-        let _ = client.mkdir(&acc).await;
+/// All files in `dir` and its subfolders, except ignored ones. Links to folders are not followed.
+fn files_below(dir: &Path, ignore: impl Fn(&Path) -> bool) -> Vec<PathBuf> {
+    let mut files = Vec::new();
+    let mut dirs = vec![dir.to_path_buf()];
+    while let Some(dir) = dirs.pop() {
+        for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+            let path = entry.path();
+            match entry.file_type() {
+                _ if ignore(&path) => {}
+                Ok(kind) if kind.is_dir() => dirs.push(path),
+                Ok(_) => files.push(path),
+                Err(_) => {}
+            }
+        }
     }
+    files
 }
 
 fn remote_parent_dir(remote_path: &str) -> Option<String> {

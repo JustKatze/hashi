@@ -1,16 +1,17 @@
 //! Application state, UI actions, demo mockup fixture, and live startup state.
 
-use std::collections::HashMap;
-use std::path::PathBuf;
+use std::collections::{HashMap, VecDeque};
 
 use chrono::{DateTime, NaiveDate, TimeZone, Utc};
 use hashi_core::{
     AgentKeyInfo, AgentSource, AuthMethod, ConnectionProfile, ConnectionStatus, DetectedAgent,
     FileEntry, HostKeyPrompt, Protocol, SessionInfo, SortField, SortOrder, TransferDirection,
-    TransferItem, TransferStatus, format_permissions, sort_entries,
+    TransferItem, TransferStatus, sort_entries,
 };
-use rune::{ColorScheme, TextEdit};
+use rune::{ColorScheme, TextEdit, Waker};
 use uuid::Uuid;
+
+use crate::bridge::{BackendCommand, Conflict, ConflictChoice};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum QueueTab {
@@ -19,35 +20,40 @@ pub enum QueueTab {
     Failed,
 }
 
-#[allow(dead_code)]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ActiveDialog {
     NewProfile,
+    DeleteProfile { id: String, name: String },
     NewFolder { is_remote: bool },
     Rename { is_remote: bool, old_name: String },
-    Chmod { name: String, mode_octal: String },
+    Delete { is_remote: bool, name: String, is_dir: bool },
+    Chmod { name: String },
     HostKeyPrompt(HostKeyPrompt),
+    Passphrase { path: String, wrong: bool },
+    Overwrite(Conflict),
 }
 
-#[allow(dead_code)]
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub enum UiAction {
     Connect,
     Disconnect,
-    SelectProfile(String),
+    TrustHostKey(HostKeyPrompt),
+    UsePassphrase(String),
     SaveNewProfile(ConnectionProfile),
+    DeleteProfile(String),
     NavigateLocal(String),
     NavigateRemote(String),
     RefreshBoth,
     UploadSelected,
     DownloadSelected,
+    ResolveConflict { id: u64, choice: ConflictChoice },
     CreateFolder { is_remote: bool, name: String },
     RenameItem { is_remote: bool, old_name: String, new_name: String },
-    DeleteSelected { is_remote: bool },
+    DeleteItem { is_remote: bool, name: String },
     ChmodItem { name: String, mode: u32 },
-    TrustHostKey(HostKeyPrompt),
     CancelTransfer(Uuid),
     RetryTransfer(Uuid),
+    ClearFinished,
     RefreshAgentKeys,
     ToggleAutoSync,
 }
@@ -73,6 +79,7 @@ pub struct HashiState {
     pub selected_profile_id: Option<String>,
 
     // Active session
+    pub connecting: bool,
     pub session: Option<SessionInfo>,
     pub session_elapsed_secs: u64,
 
@@ -108,14 +115,23 @@ pub struct HashiState {
 
     // Dialogs & notices
     pub active_dialog: Option<ActiveDialog>,
+    /// Questions from the backend that came up while another dialog was open.
+    pub waiting_dialogs: VecDeque<ActiveDialog>,
     pub dialog_input: TextEdit,
     pub status_notice: Option<String>,
+
+    // Deadlines in seconds of the app's clock
+    pub notice_until: Option<f64>,
+    pub local_refresh_at: Option<f64>,
+    pub remote_refresh_at: Option<f64>,
 
     // Pending actions for backend wiring
     pub pending_actions: Vec<UiAction>,
 
     // Live Tokio backend bridge (lazily started in non-demo mode)
     pub bridge: Option<crate::bridge::BackendBridge>,
+    /// Makes an idle window poll when the backend has something to say.
+    pub waker: Option<Waker>,
 
     // Demo mode flag (keeps mockup display faithful when browsing scenes)
     pub is_demo: bool,
@@ -184,16 +200,136 @@ impl HashiState {
         self.local_entries.iter().filter(|e| !e.is_dir).map(|e| e.size).sum()
     }
 
+    pub fn send(&self, command: BackendCommand) {
+        if let Some(bridge) = &self.bridge {
+            bridge.send(command);
+        }
+    }
+
     pub fn select_profile(&mut self, id: &str) {
         if let Some(p) = self.profiles.iter().find(|p| p.id == id).cloned() {
-            self.selected_profile_id = Some(p.id.clone());
-            self.protocol = p.protocol;
+            self.selected_profile_id = Some(p.id);
             self.host_input = text_edit(&p.host);
             self.user_input = text_edit(&p.username);
+            self.set_auth_method(p.auth);
+            self.set_protocol(p.protocol);
             self.port_input = text_edit(&p.port.to_string());
-            self.auth_method = p.auth.clone();
-            self.key_input = text_edit(&p.auth.display_label());
-            self.push_action(UiAction::SelectProfile(p.id));
+        }
+    }
+
+    pub fn set_auth_method(&mut self, auth: AuthMethod) {
+        self.key_input = text_edit(match &auth {
+            AuthMethod::KeyFile { path, .. } => path,
+            AuthMethod::Password(_) | AuthMethod::Agent { .. } => "",
+        });
+        self.auth_method = auth;
+    }
+
+    pub fn set_protocol(&mut self, protocol: Protocol) {
+        self.protocol = protocol;
+        self.port_input = text_edit(&protocol.default_port().to_string());
+        // Keys only exist in SSH.
+        if protocol != Protocol::Sftp && !matches!(self.auth_method, AuthMethod::Password(_)) {
+            self.set_auth_method(AuthMethod::Password(String::new()));
+        }
+    }
+
+    /// Shows `notice` in the status bar for a while.
+    pub fn show_notice(&mut self, notice: String, clock: f64) {
+        self.status_notice = Some(notice);
+        self.notice_until = Some(clock + 10.0);
+    }
+
+    pub fn begin_connecting(&mut self, profile_id: &str, host: &str) {
+        self.end_connecting();
+        self.connecting = true;
+        self.session = None;
+        self.remote_entries.clear();
+        self.remote_selected = None;
+        self.profile_statuses
+            .insert(profile_id.to_string(), ConnectionStatus::Connecting);
+        self.status_notice = Some(format!("Verbinde mit {host}…"));
+        self.notice_until = None;
+    }
+
+    /// Leaves the connecting state; there is no connection until the next one is reported.
+    pub fn end_connecting(&mut self) {
+        if self.connecting {
+            self.connecting = false;
+            self.status_notice = None;
+        }
+        self.profile_statuses.clear();
+    }
+
+    /// Opens `dialog`, after the current one if there is any.
+    pub fn show_dialog(&mut self, dialog: ActiveDialog) {
+        self.waiting_dialogs.push_back(dialog);
+        self.show_next_dialog();
+    }
+
+    pub fn show_next_dialog(&mut self) -> bool {
+        if self.active_dialog.is_some() {
+            return false;
+        }
+        self.active_dialog = self.waiting_dialogs.pop_front();
+        self.dialog_input = text_edit("");
+        self.active_dialog.is_some()
+    }
+
+    /// Opens a dialog with a text field that starts out with `input`.
+    pub fn open_dialog(&mut self, dialog: ActiveDialog, input: &str) {
+        self.active_dialog = Some(dialog);
+        self.dialog_input = text_edit(input);
+    }
+
+    /// Closes the dialog without doing what it offers.
+    pub fn dismiss_dialog(&mut self) {
+        if let Some(ActiveDialog::Overwrite(conflict)) = &self.active_dialog {
+            let (id, choice) = (conflict.id, ConflictChoice::Cancel);
+            self.push_action(UiAction::ResolveConflict { id, choice });
+        }
+        self.close_dialog();
+    }
+
+    pub fn close_dialog(&mut self) {
+        self.active_dialog = None;
+        // It may hold a passphrase.
+        self.dialog_input = text_edit("");
+    }
+
+    pub fn selected_entry(&self, is_remote: bool) -> Option<&FileEntry> {
+        let (entries, selected) = if is_remote {
+            (&self.remote_entries, &self.remote_selected)
+        } else {
+            (&self.local_entries, &self.local_selected)
+        };
+        let name = selected.as_ref()?;
+        entries.iter().find(|e| &e.name == name)
+    }
+
+    pub fn ask_rename(&mut self, is_remote: bool) {
+        if let Some(old_name) = self.selected_entry(is_remote).map(|e| e.name.clone()) {
+            let input = old_name.clone();
+            self.open_dialog(ActiveDialog::Rename { is_remote, old_name }, &input);
+        }
+    }
+
+    pub fn ask_delete(&mut self, is_remote: bool) {
+        if let Some(entry) = self.selected_entry(is_remote) {
+            let dialog = ActiveDialog::Delete {
+                is_remote,
+                name: entry.name.clone(),
+                is_dir: entry.is_dir && !entry.is_symlink,
+            };
+            self.open_dialog(dialog, "");
+        }
+    }
+
+    pub fn ask_chmod(&mut self) {
+        if let Some(entry) = self.selected_entry(true) {
+            let mode = entry.mode.map_or(String::new(), |m| format!("{m:o}"));
+            let name = entry.name.clone();
+            self.open_dialog(ActiveDialog::Chmod { name }, &mode);
         }
     }
 
@@ -219,18 +355,14 @@ impl HashiState {
         sort_entries(&mut self.remote_entries, field, next_order);
     }
 
+    // The path changes together with the entries once the folder has been read. Until then the
+    // old ones stay, so a transfer can't combine a name with the wrong folder.
+
     pub fn navigate_local(&mut self, path: String) {
-        self.local_path = path.clone();
-        self.local_selected = None;
-        if !self.is_demo {
-            self.local_entries = read_local_dir(&path, self.local_sort.0, self.local_sort.1);
-        }
         self.push_action(UiAction::NavigateLocal(path));
     }
 
     pub fn navigate_remote(&mut self, path: String) {
-        self.remote_path = path.clone();
-        self.remote_selected = None;
         self.push_action(UiAction::NavigateRemote(path));
     }
 
@@ -255,6 +387,7 @@ impl HashiState {
             profiles: Vec::new(),
             profile_statuses: HashMap::new(),
             selected_profile_id: None,
+            connecting: false,
             session: None,
             session_elapsed_secs: 0,
             local_path: home,
@@ -278,10 +411,15 @@ impl HashiState {
             sidebar_visible: true,
             queue_visible: true,
             active_dialog: None,
+            waiting_dialogs: VecDeque::new(),
             dialog_input: text_edit(""),
             status_notice: None,
+            notice_until: None,
+            local_refresh_at: None,
+            remote_refresh_at: None,
             pending_actions: Vec::new(),
             bridge: None,
+            waker: None,
             is_demo: false,
         }
     }
@@ -393,6 +531,7 @@ impl HashiState {
             protocol: Protocol::Sftp,
             host: "sftp.example.de".into(),
             port: 22,
+            username: "deploy".into(),
             cipher: "chacha20-poly1305".into(),
             fingerprint: "SHA256:9f8a7b6c5d4e3f2a1b0c9d8e7f6a5b4c3d2e1fa2".into(),
             host_key_trusted: true,
@@ -444,6 +583,7 @@ impl HashiState {
             profiles,
             profile_statuses,
             selected_profile_id: Some("produktion".into()),
+            connecting: false,
             session,
             session_elapsed_secs: 5047, // 01:24:07
             local_path: "~/Projekte/website".into(),
@@ -467,10 +607,15 @@ impl HashiState {
             sidebar_visible: true,
             queue_visible: true,
             active_dialog: None,
+            waiting_dialogs: VecDeque::new(),
             dialog_input: text_edit(""),
             status_notice: None,
+            notice_until: None,
+            local_refresh_at: None,
+            remote_refresh_at: None,
             pending_actions: Vec::new(),
             bridge: None,
+            waker: None,
             is_demo: true,
         }
     }
@@ -482,83 +627,4 @@ pub fn text_edit(initial: &str) -> TextEdit {
     ed.anchor = ed.text.len();
     ed.focus = ed.text.len();
     ed
-}
-
-/// Read a local directory into sorted `FileEntry` records.
-pub fn read_local_dir(path: &str, sort_field: SortField, sort_order: SortOrder) -> Vec<FileEntry> {
-    let mut out = Vec::new();
-    let dir = PathBuf::from(path);
-    let Ok(rd) = std::fs::read_dir(&dir) else {
-        return out;
-    };
-    for entry in rd.flatten() {
-        let name = entry.file_name().to_string_lossy().to_string();
-        if name.starts_with('.') {
-            continue;
-        }
-        let full = entry.path();
-        let Ok(meta) = entry.metadata() else {
-            continue;
-        };
-        let is_dir = meta.is_dir();
-        let is_symlink = meta.file_type().is_symlink();
-        let size = if is_dir { 0 } else { meta.len() };
-        let modified = meta.modified().ok().map(DateTime::<Utc>::from);
-        #[cfg(unix)]
-        let (mode, permissions) = {
-            use std::os::unix::fs::PermissionsExt;
-            let m = meta.permissions().mode() & 0o7777;
-            (Some(m), Some(format_permissions(m, is_dir)))
-        };
-        #[cfg(not(unix))]
-        let (mode, permissions) = (None, None);
-
-        out.push(FileEntry {
-            name,
-            path: full.to_string_lossy().to_string(),
-            is_dir,
-            is_symlink,
-            size,
-            modified,
-            permissions,
-            mode,
-        });
-    }
-    sort_entries(&mut out, sort_field, sort_order);
-    out
-}
-
-/// Split a path into clickable breadcrumb segments `(label, full_path)`.
-pub fn breadcrumb_segments(path: &str) -> Vec<(String, String)> {
-    let trimmed = path.trim();
-    if trimmed.is_empty() || trimmed == "/" {
-        return vec![("/".to_string(), "/".to_string())];
-    }
-
-    if let Some(rest) = trimmed.strip_prefix('~') {
-        let mut segs = vec![("~".to_string(), "~".to_string())];
-        let mut acc = "~".to_string();
-        for part in rest.trim_matches('/').split('/').filter(|p| !p.is_empty()) {
-            acc.push('/');
-            acc.push_str(part);
-            segs.push((part.to_string(), acc.clone()));
-        }
-        return segs;
-    }
-
-    let mut segs = Vec::new();
-    let mut acc = String::new();
-    if trimmed.starts_with('/') {
-        segs.push(("/".to_string(), "/".to_string()));
-    }
-    for part in trimmed.trim_matches('/').split('/').filter(|p| !p.is_empty()) {
-        if acc.is_empty() && trimmed.starts_with('/') {
-            acc.push('/');
-        } else if !acc.is_empty() {
-            acc.push('/');
-        }
-        acc.push_str(part);
-        segs.push((part.to_string(), acc.clone()));
-    }
-    segs
 }

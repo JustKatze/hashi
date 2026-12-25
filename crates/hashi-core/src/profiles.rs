@@ -1,4 +1,5 @@
 use std::collections::HashMap;
+use std::io::Write;
 use std::path::{Path, PathBuf};
 
 use directories::ProjectDirs;
@@ -20,15 +21,39 @@ fn config_dir() -> PathBuf {
 }
 
 fn ensure_parent_dir(path: &Path) -> Result<()> {
-    if let Some(parent) = path.parent() {
-        if !parent.as_os_str().is_empty() {
-            std::fs::create_dir_all(parent)?;
-        }
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        std::fs::create_dir_all(parent)?;
+    }
+    Ok(())
+}
+
+/// Replaces `path` in one step so a crash can't leave a truncated file, readable only by the user.
+fn write_private(path: &Path, contents: &str) -> Result<()> {
+    ensure_parent_dir(path)?;
+    let tmp = path.with_extension(format!("{}.tmp", uuid::Uuid::new_v4().simple()));
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let written = options.open(&tmp).and_then(|mut file| {
+        file.write_all(contents.as_bytes())?;
+        file.sync_all()
+    });
+    if let Err(err) = written.and_then(|()| std::fs::rename(&tmp, path)) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(err.into());
     }
     Ok(())
 }
 
 /// Persistent store for saved connection profiles (`profiles.json`).
+///
+/// Passwords and passphrases are never written; the user enters them when connecting.
 #[derive(Debug, Clone)]
 pub struct ProfileStore {
     path: PathBuf,
@@ -68,10 +93,14 @@ impl ProfileStore {
     }
 
     pub fn save(&self, profiles: &[ConnectionProfile]) -> Result<()> {
-        ensure_parent_dir(&self.path)?;
-        let json = serde_json::to_string_pretty(profiles)?;
-        std::fs::write(&self.path, json)?;
-        Ok(())
+        let stripped: Vec<ConnectionProfile> = profiles
+            .iter()
+            .map(|p| ConnectionProfile {
+                auth: p.auth.without_secrets(),
+                ..p.clone()
+            })
+            .collect();
+        write_private(&self.path, &serde_json::to_string_pretty(&stripped)?)
     }
 
     /// Inserts a new profile or updates an existing profile with the same `id`.
@@ -118,7 +147,12 @@ impl KnownHostsStore {
             path,
             entries: HashMap::new(),
         };
-        let _ = store.load();
+        if let Err(err) = store.load() {
+            // Keep the unreadable file: the next `trust` would otherwise overwrite every entry.
+            let backup = store.path.with_extension("json.corrupt");
+            tracing::warn!("known_hosts unreadable ({err}), moved to {}", backup.display());
+            let _ = std::fs::rename(&store.path, backup);
+        }
         store
     }
 
@@ -141,10 +175,7 @@ impl KnownHostsStore {
     }
 
     pub fn save(&self) -> Result<()> {
-        ensure_parent_dir(&self.path)?;
-        let json = serde_json::to_string_pretty(&self.entries)?;
-        std::fs::write(&self.path, json)?;
-        Ok(())
+        write_private(&self.path, &serde_json::to_string_pretty(&self.entries)?)
     }
 
     pub fn check(&self, host: &str, port: u16, fp: &str) -> HostKeyTrust {
@@ -191,7 +222,11 @@ mod tests {
 
         let list = store.upsert(p1.clone()).unwrap();
         assert_eq!(list.len(), 1);
-        assert_eq!(store.load().unwrap()[0].name, "Prod Web");
+        let saved = store.load().unwrap();
+        assert_eq!(saved[0].name, "Prod Web");
+        // The method is remembered, the secret is not.
+        assert_eq!(saved[0].auth, AuthMethod::Password(String::new()));
+        assert!(!std::fs::read_to_string(store.path()).unwrap().contains("secret"));
 
         p1.name = "Prod Web Updated".into();
         let list = store.upsert(p1.clone()).unwrap();
@@ -201,6 +236,19 @@ mod tests {
         let list = store.remove(&p1.id).unwrap();
         assert!(list.is_empty());
         assert!(store.load().unwrap().is_empty());
+    }
+
+    #[test]
+    fn unreadable_known_hosts_is_kept_as_backup() {
+        let tmp = TempDir::new().unwrap();
+        let path = tmp.path().join("known_hosts.json");
+        std::fs::write(&path, "{ broken").unwrap();
+
+        let mut store = KnownHostsStore::with_path(path.clone());
+        store.trust("example.com", 22, "SHA256:abc".into()).unwrap();
+
+        let backup = std::fs::read_to_string(tmp.path().join("known_hosts.json.corrupt")).unwrap();
+        assert_eq!(backup, "{ broken");
     }
 
     #[test]

@@ -5,6 +5,13 @@ on:
     tags:
       - "v*"
   workflow_dispatch:
+  # Builds and installs the packages without publishing them.
+  pull_request:
+    paths:
+      - ".github/workflows/release.yml"
+      - "scripts/**"
+      - "Cargo.toml"
+      - "Cargo.lock"
 
 permissions:
   contents: write
@@ -16,6 +23,7 @@ jobs:
   build:
     name: Build (${{ matrix.artifact }})
     runs-on: ${{ matrix.os }}
+    container: ${{ matrix.container }}
     strategy:
       fail-fast: false
       matrix:
@@ -24,6 +32,9 @@ jobs:
             target: x86_64-unknown-linux-gnu
             artifact: linux-x64
             kind: linux
+            # The oldest glibc we support (2.36). A binary built on ubuntu-latest only runs
+            # on distributions that are at least as new.
+            container: rust:1-bookworm
           - os: macos-latest
             target: aarch64-apple-darwin
             artifact: macos-arm64
@@ -40,11 +51,22 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Install Linux runtime & packaging tools
+      - name: Read the version
+        id: version
+        shell: bash
+        run: |
+          VER=$(sed -n '/^\[workspace.package\]/,/^\[/s/^version = "\(.*\)"/\1/p' Cargo.toml | tr -d '\r')
+          if [[ "$GITHUB_REF" == refs/tags/v* && "$GITHUB_REF_NAME" != "v$VER" ]]; then
+            echo "::error::The tag is $GITHUB_REF_NAME, but Cargo.toml says $VER"
+            exit 1
+          fi
+          echo "version=$VER" >> "$GITHUB_OUTPUT"
+
+      - name: Install Linux packaging tools
         if: runner.os == 'Linux'
         run: |
-          sudo apt-get update
-          sudo apt-get install -y libxkbcommon0 libwayland-client0 libxkbcommon-x11-0 mesa-vulkan-drivers rpm zstd
+          apt-get update
+          apt-get install -y rpm zstd
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
@@ -57,111 +79,19 @@ jobs:
           key: release-${{ matrix.target }}
 
       - name: Build release binary
-        run: cargo build --release --bin hashi --target ${{ matrix.target }}
+        run: cargo build --release --locked --bin hashi --target ${{ matrix.target }}
 
       - name: Package Linux (.tar.gz + .deb + .rpm + Arch .pkg.tar.zst)
         if: matrix.kind == 'linux'
-        shell: bash
-        run: |
-          set -euo pipefail
-          TAG="${GITHUB_REF_NAME:-v0.1.0}"
-          VER="${TAG#v}"
-          mkdir -p out
-
-          # 1. Universal Tarball
-          STAGE="hashi-${TAG}-${{ matrix.artifact }}"
-          mkdir -p "$STAGE"
-          cp "target/${{ matrix.target }}/release/hashi" "$STAGE/hashi"
-          cp README.md LICENSE "$STAGE/"
-          tar -czf "out/${STAGE}.tar.gz" "$STAGE"
-
-          # Shared Linux root layout
-          ROOT="linux-root"
-          mkdir -p "$ROOT/usr/bin" "$ROOT/usr/share/applications" "$ROOT/usr/share/icons/hicolor/512x512/apps"
-          cp "target/${{ matrix.target }}/release/hashi" "$ROOT/usr/bin/hashi"
-          chmod 755 "$ROOT/usr/bin/hashi"
-          cp assets/logo-squircle.png "$ROOT/usr/share/icons/hicolor/512x512/apps/hashi.png"
-          printf '%s\n' \
-            '[Desktop Entry]' \
-            'Name=Hashi' \
-            'Comment=SFTP, FTP and FTPS Client' \
-            'Exec=/usr/bin/hashi' \
-            'Icon=hashi' \
-            'Terminal=false' \
-            'Type=Application' \
-            'Categories=Network;FileTransfer;Development;' \
-            > "$ROOT/usr/share/applications/hashi.desktop"
-
-          # 2. Debian / Ubuntu (.deb)
-          DEB="deb-root"
-          mkdir -p "$DEB/DEBIAN"
-          cp -a "$ROOT/usr" "$DEB/usr"
-          printf '%s\n' \
-            'Package: hashi' \
-            "Version: ${VER}" \
-            'Section: net' \
-            'Priority: optional' \
-            'Architecture: amd64' \
-            'Depends: libxkbcommon0, libwayland-client0' \
-            'Maintainer: Hashi Contributors' \
-            'Description: Cross-platform SFTP, FTP, and FTPS client built with Rust and Rune' \
-            > "$DEB/DEBIAN/control"
-          dpkg-deb --build "$DEB" "out/hashi-${TAG}-linux-amd64.deb"
-
-          # 3. Fedora / RHEL / openSUSE (.rpm)
-          RPM_TOP="$PWD/rpmbuild"
-          mkdir -p "$RPM_TOP"/{BUILD,RPMS,SOURCES,SPECS,SRPMS}
-          printf '%s\n' \
-            'Name: hashi' \
-            "Version: ${VER}" \
-            'Release: 1' \
-            'Summary: Cross-platform SFTP, FTP, and FTPS client built with Rust and Rune' \
-            'License: MIT' \
-            'Requires: libxkbcommon, wayland-client' \
-            '' \
-            '%description' \
-            'Fast, minimalist SFTP, FTP, and FTPS client built with Rust and Rune.' \
-            '' \
-            '%install' \
-            "cp -a $PWD/$ROOT/usr %{buildroot}/usr" \
-            '' \
-            '%files' \
-            '/usr/bin/hashi' \
-            '/usr/share/applications/hashi.desktop' \
-            '/usr/share/icons/hicolor/512x512/apps/hashi.png' \
-            > "$RPM_TOP/SPECS/hashi.spec"
-          rpmbuild --define "_topdir $RPM_TOP" --target x86_64 -bb "$RPM_TOP/SPECS/hashi.spec"
-          cp "$RPM_TOP/RPMS/x86_64/"*.rpm "out/hashi-${TAG}-linux-x86_64.rpm"
-
-          # 4. Arch Linux (.pkg.tar.zst)
-          ARCH="arch-root"
-          mkdir -p "$ARCH"
-          cp -a "$ROOT/usr" "$ARCH/usr"
-          SIZE_BYTES=$(du -sb "$ARCH/usr" | awk '{print $1}')
-          BUILD_DATE=$(date +%s)
-          printf '%s\n' \
-            'pkgname = hashi' \
-            'pkgbase = hashi' \
-            "pkgver = ${VER}-1" \
-            'pkgdesc = Cross-platform SFTP, FTP, and FTPS client built with Rust and Rune' \
-            'url = https://github.com/JustKatze/hashi' \
-            "builddate = ${BUILD_DATE}" \
-            'packager = Hashi Contributors' \
-            "size = ${SIZE_BYTES}" \
-            'arch = x86_64' \
-            'license = MIT' \
-            'depend = libxkbcommon' \
-            'depend = wayland' \
-            > "$ARCH/.PKGINFO"
-          tar --zstd -C "$ARCH" -cf "out/hashi-${TAG}-linux-x86_64.pkg.tar.zst" .PKGINFO usr
+        run: scripts/package-linux.sh target/${{ matrix.target }}/release/hashi out
 
       - name: Package macOS (.pkg + .dmg)
         if: matrix.kind == 'macos'
         shell: bash
         run: |
           set -euo pipefail
-          TAG="${GITHUB_REF_NAME:-v0.1.0}"
-          VER="${TAG#v}"
+          VER="${{ steps.version.outputs.version }}"
+          TAG="v${VER}"
           mkdir -p out
 
           # Build AppIcon.icns from assets/logo-squircle.png
@@ -217,7 +147,7 @@ jobs:
         if: matrix.kind == 'windows'
         shell: pwsh
         run: |
-          $tag = if ($env:GITHUB_REF_NAME) { $env:GITHUB_REF_NAME } else { "v0.1.0" }
+          $tag = "v${{ steps.version.outputs.version }}"
           New-Item -ItemType Directory -Force -Path out | Out-Null
 
           # 1. Direct standalone .exe
@@ -237,9 +167,28 @@ jobs:
           name: hashi-${{ matrix.artifact }}
           path: out/*
 
+  verify-packages:
+    name: Install on ${{ matrix.image }}
+    needs: build
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        image: ["debian:12", "ubuntu:24.04", "fedora:latest", "archlinux:latest"]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: hashi-linux-x64
+          path: dist
+      - name: Install the package and check it
+        run: |
+          docker run --rm -v "$PWD/dist:/dist:ro" -v "$PWD/scripts:/scripts:ro" \
+            "${{ matrix.image }}" bash /scripts/verify-package.sh /dist
+
   publish:
     name: Publish GitHub Release
-    needs: build
+    needs: [build, verify-packages]
     runs-on: ubuntu-latest
     if: startsWith(github.ref, 'refs/tags/v')
     steps:

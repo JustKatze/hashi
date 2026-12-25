@@ -2,9 +2,9 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
-use tokio::sync::{mpsc, Semaphore};
+use tokio::sync::{mpsc, oneshot, Semaphore};
 use uuid::Uuid;
 
 use crate::client::{CancelFlag, ProgressCallback, RemoteClient};
@@ -18,9 +18,19 @@ pub enum TransferEvent {
     Cleared,
 }
 
+/// Smallest pause between two progress events of one transfer.
+const PROGRESS_INTERVAL: Duration = Duration::from_millis(50);
+
 struct ManagerState {
     items: Vec<TransferItem>,
+    /// The flag of each transfer's current attempt; also tells attempts apart after a retry.
     cancels: HashMap<Uuid, CancelFlag>,
+    /// The server account of each transfer.
+    endpoints: HashMap<Uuid, String>,
+    /// Told how a transfer ended, once.
+    waiters: HashMap<Uuid, Vec<oneshot::Sender<TransferStatus>>>,
+    /// One lock per file being written, so two transfers never write to it at once.
+    targets: HashMap<String, Arc<tokio::sync::Mutex<()>>>,
     events: Option<mpsc::UnboundedSender<TransferEvent>>,
 }
 
@@ -47,6 +57,9 @@ impl TransferManager {
             state: Arc::new(Mutex::new(ManagerState {
                 items: Vec::new(),
                 cancels: HashMap::new(),
+                endpoints: HashMap::new(),
+                waiters: HashMap::new(),
+                targets: HashMap::new(),
                 events: None,
             })),
         }
@@ -63,7 +76,24 @@ impl TransferManager {
         }
     }
 
+    /// Resolves once transfer `id` ends. An unknown `id` never resolves with a status.
+    pub fn completion(&self, id: Uuid) -> oneshot::Receiver<TransferStatus> {
+        let (tx, rx) = oneshot::channel();
+        let mut state = self.state.lock().unwrap();
+        match state.items.iter().find(|i| i.id == id).map(|i| &i.status) {
+            Some(status) if is_active(status) => state.waiters.entry(id).or_default().push(tx),
+            Some(status) => {
+                let _ = tx.send(status.clone());
+            }
+            None => {}
+        }
+        rx
+    }
+
     /// Enqueues a file upload and schedules it on the Tokio runtime.
+    ///
+    /// An identical upload that hasn't started yet will send the file as it is by then, so its id
+    /// is returned instead of queueing the same work twice.
     pub fn enqueue_upload(
         &self,
         client: Arc<dyn RemoteClient>,
@@ -136,11 +166,22 @@ impl TransferManager {
             status: TransferStatus::Queued,
         };
         let cancel = Arc::new(AtomicBool::new(false));
+        let endpoint = client.session_info().endpoint();
 
         {
             let mut state = self.state.lock().unwrap();
+            if let Some(queued) = state.items.iter().find(|i| {
+                i.status == TransferStatus::Queued
+                    && state.endpoints.get(&i.id) == Some(&endpoint)
+                    && i.direction == item.direction
+                    && i.local_path == item.local_path
+                    && i.remote_path == item.remote_path
+            }) {
+                return queued.id;
+            }
             state.items.push(item.clone());
             state.cancels.insert(id, cancel.clone());
+            state.endpoints.insert(id, endpoint);
             if let Some(tx) = &state.events {
                 let _ = tx.send(TransferEvent::Updated(item.clone()));
             }
@@ -153,32 +194,54 @@ impl TransferManager {
     /// Requests cancellation of an active or queued transfer.
     pub fn cancel(&self, id: Uuid) -> bool {
         let mut state = self.state.lock().unwrap();
+        let Some(item) = state
+            .items
+            .iter_mut()
+            .find(|i| i.id == id && is_active(&i.status))
+        else {
+            return false;
+        };
+        item.status = TransferStatus::Cancelled;
+        item.speed_bps = 0;
+        let item = item.clone();
         if let Some(flag) = state.cancels.get(&id) {
             flag.store(true, Ordering::Relaxed);
         }
-        let mut updated = None;
-        if let Some(item) = state.items.iter_mut().find(|i| i.id == id) {
-            if matches!(
-                item.status,
-                TransferStatus::Queued | TransferStatus::Running | TransferStatus::Paused
-            ) {
-                item.status = TransferStatus::Cancelled;
-                item.speed_bps = 0;
-                updated = Some(item.clone());
-            }
-        }
-        if let (Some(tx), Some(item)) = (&state.events, updated) {
+        state.finish(id, &TransferStatus::Cancelled);
+        if let Some(tx) = &state.events {
             let _ = tx.send(TransferEvent::Updated(item));
-            return true;
         }
-        false
+        true
     }
 
-    /// Retries a failed or cancelled transfer using the provided client.
+    /// Requests cancellation of everything that hasn't finished.
+    pub fn cancel_active(&self) {
+        let active: Vec<Uuid> = {
+            let state = self.state.lock().unwrap();
+            let active = state.items.iter().filter(|i| is_active(&i.status));
+            active.map(|i| i.id).collect()
+        };
+        for id in active {
+            self.cancel(id);
+        }
+    }
+
+    /// Waits up to `grace` until no transfer is running, so cancelled ones can clean up.
+    pub async fn idle(&self, grace: Duration) {
+        // Every worker holds a permit until it is done.
+        let all = self.semaphore.acquire_many(self.max_parallel as u32);
+        let _ = tokio::time::timeout(grace, all).await;
+    }
+
+    /// Retries a failed or cancelled transfer. Refused if `client` is connected to another server
+    /// or account than the transfer was started with.
     pub fn retry(&self, id: Uuid, client: Arc<dyn RemoteClient>) -> bool {
         let cancel = Arc::new(AtomicBool::new(false));
         let item = {
             let mut state = self.state.lock().unwrap();
+            if state.endpoints.get(&id) != Some(&client.session_info().endpoint()) {
+                return false;
+            }
             let Some(item) = state.items.iter_mut().find(|i| i.id == id) else {
                 return false;
             };
@@ -209,16 +272,12 @@ impl TransferManager {
         let active_ids: Vec<Uuid> = state
             .items
             .iter()
-            .filter(|i| {
-                matches!(
-                    i.status,
-                    TransferStatus::Queued | TransferStatus::Running | TransferStatus::Paused
-                )
-            })
+            .filter(|i| is_active(&i.status))
             .map(|i| i.id)
             .collect();
         state.items.retain(|i| active_ids.contains(&i.id));
         state.cancels.retain(|id, _| active_ids.contains(id));
+        state.endpoints.retain(|id, _| active_ids.contains(id));
         if let Some(tx) = &state.events {
             let _ = tx.send(TransferEvent::Cleared);
         }
@@ -256,113 +315,171 @@ impl TransferManager {
         let state = self.state.clone();
 
         tokio::spawn(async move {
-            let Ok(_permit) = semaphore.acquire_owned().await else {
-                return;
+            // Wait for the target before taking a permit, or transfers to one busy file would
+            // keep others from running.
+            let target_key = target_key(client.as_ref(), &item);
+            let target = {
+                let mut st = state.lock().unwrap();
+                st.targets.entry(target_key.clone()).or_default().clone()
             };
-
-            if cancel.load(Ordering::Relaxed) {
-                update_item(&state, id, |entry| {
-                    entry.status = TransferStatus::Cancelled;
-                    entry.speed_bps = 0;
-                });
-                return;
-            }
-
-            update_item(&state, id, |entry| {
-                entry.status = TransferStatus::Running;
-            });
-
-            let started = Instant::now();
-            let state_for_progress = state.clone();
-            let progress: ProgressCallback = Arc::new(move |done, total| {
-                let elapsed = started.elapsed().as_secs_f64();
-                let speed = if elapsed > 0.05 {
-                    (done as f64 / elapsed) as u64
-                } else {
-                    0
+            {
+                let _target = target.lock().await;
+                let Ok(_permit) = semaphore.acquire().await else {
+                    return;
                 };
-                update_item(&state_for_progress, id, |entry| {
-                    entry.transferred_bytes = done;
-                    if total > 0 {
-                        entry.total_bytes = total;
-                    }
-                    entry.speed_bps = speed;
-                });
-            });
-
-            let local_path = PathBuf::from(&item.local_path);
-            let result = match item.direction {
-                TransferDirection::Upload => {
-                    client
-                        .upload_file(&local_path, &item.remote_path, progress, cancel.clone())
-                        .await
-                }
-                TransferDirection::Download => {
-                    client
-                        .download_file(&item.remote_path, &local_path, progress, cancel.clone())
-                        .await
-                }
-            };
-
-            match result {
-                Ok(bytes) => {
-                    update_item(&state, id, |entry| {
-                        entry.transferred_bytes = bytes;
-                        if entry.total_bytes == 0 {
-                            entry.total_bytes = bytes;
-                        }
-                        entry.speed_bps = 0;
-                        entry.status = TransferStatus::Completed;
-                    });
-                }
-                Err(HashiError::Cancelled) => {
-                    update_item(&state, id, |entry| {
-                        entry.speed_bps = 0;
-                        entry.status = TransferStatus::Cancelled;
-                    });
-                }
-                Err(err) => {
-                    update_item(&state, id, |entry| {
-                        entry.speed_bps = 0;
-                        entry.status = TransferStatus::Failed(err.to_string());
-                    });
-                }
+                run_transfer(&state, id, client.as_ref(), &cancel, &item).await;
             }
 
-            if let Ok(mut st) = state.lock() {
-                st.cancels.remove(&id);
+            let mut st = state.lock().unwrap();
+            // The map and this task hold the last two references when nobody else waits.
+            if Arc::strong_count(&target) <= 2 {
+                st.targets.remove(&target_key);
             }
         });
     }
 }
 
+impl ManagerState {
+    fn finish(&mut self, id: Uuid, status: &TransferStatus) {
+        for waiter in self.waiters.remove(&id).unwrap_or_default() {
+            let _ = waiter.send(status.clone());
+        }
+    }
+}
+
+fn is_active(status: &TransferStatus) -> bool {
+    matches!(
+        status,
+        TransferStatus::Queued | TransferStatus::Running | TransferStatus::Paused
+    )
+}
+
+fn target_key(client: &dyn RemoteClient, item: &TransferItem) -> String {
+    match item.direction {
+        TransferDirection::Upload => {
+            format!("{}{}", client.session_info().endpoint(), item.remote_path)
+        }
+        TransferDirection::Download => item.local_path.clone(),
+    }
+}
+
+async fn run_transfer(
+    state: &Arc<Mutex<ManagerState>>,
+    id: Uuid,
+    client: &dyn RemoteClient,
+    cancel: &CancelFlag,
+    item: &TransferItem,
+) {
+    // `cancel` already reported the state of a transfer that never started.
+    let started_running = update_item(state, id, cancel, |entry| {
+        entry.status = TransferStatus::Running;
+    });
+    if !started_running {
+        return;
+    }
+
+    let started = Instant::now();
+    let last_event = Mutex::new(None::<Instant>);
+    let progress_state = state.clone();
+    let progress_cancel = cancel.clone();
+    let progress: ProgressCallback = Arc::new(move |done, total| {
+        {
+            let mut last = last_event.lock().unwrap();
+            if done != total && last.is_some_and(|at| at.elapsed() < PROGRESS_INTERVAL) {
+                return;
+            }
+            *last = Some(Instant::now());
+        }
+        let elapsed = started.elapsed().as_secs_f64();
+        let speed = if elapsed > 0.05 {
+            (done as f64 / elapsed) as u64
+        } else {
+            0
+        };
+        update_item(&progress_state, id, &progress_cancel, |entry| {
+            entry.transferred_bytes = done;
+            if total > 0 {
+                entry.total_bytes = total;
+            }
+            entry.speed_bps = speed;
+        });
+    });
+
+    let local_path = PathBuf::from(&item.local_path);
+    let result = match item.direction {
+        TransferDirection::Upload => {
+            client
+                .upload_file(&local_path, &item.remote_path, progress, cancel.clone())
+                .await
+        }
+        TransferDirection::Download => {
+            client
+                .download_file(&item.remote_path, &local_path, progress, cancel.clone())
+                .await
+        }
+    };
+
+    let status = match &result {
+        Ok(_) => TransferStatus::Completed,
+        Err(HashiError::Cancelled) => TransferStatus::Cancelled,
+        Err(err) => TransferStatus::Failed(err.to_string()),
+    };
+    update_item(state, id, cancel, |entry| {
+        if let Ok(bytes) = result {
+            entry.transferred_bytes = bytes;
+            entry.total_bytes = bytes;
+        }
+        entry.speed_bps = 0;
+        entry.status = status.clone();
+    });
+
+    let mut st = state.lock().unwrap();
+    if st.cancels.get(&id).is_some_and(|flag| Arc::ptr_eq(flag, cancel)) {
+        st.cancels.remove(&id);
+        st.finish(id, &status);
+    }
+}
+
+/// Changes the item unless this attempt was cancelled or replaced by a retry, which own its
+/// state from then on.
 fn update_item(
     state: &Arc<Mutex<ManagerState>>,
     id: Uuid,
+    attempt: &CancelFlag,
     mutate: impl FnOnce(&mut TransferItem),
-) {
+) -> bool {
     let mut st = state.lock().unwrap();
-    let mut updated = None;
-    if let Some(item) = st.items.iter_mut().find(|i| i.id == id) {
-        mutate(item);
-        updated = Some(item.clone());
+    let current = st.cancels.get(&id).is_some_and(|flag| Arc::ptr_eq(flag, attempt));
+    if !current || attempt.load(Ordering::Relaxed) {
+        return false;
     }
-    if let (Some(tx), Some(item)) = (&st.events, updated) {
+    let Some(item) = st.items.iter_mut().find(|i| i.id == id) else {
+        return false;
+    };
+    mutate(item);
+    let item = item.clone();
+    if let Some(tx) = &st.events {
         let _ = tx.send(TransferEvent::Updated(item));
     }
+    true
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::model::{FileEntry, Protocol, Result, SessionInfo};
+    use crate::model::{FileEntry, Protocol, RemoteStat, Result, SessionInfo};
     use async_trait::async_trait;
     use chrono::Utc;
     use std::path::Path;
+    use std::sync::atomic::AtomicUsize;
     use tempfile::TempDir;
 
+    #[derive(Default)]
     struct MockClient {
         should_fail: AtomicBool,
+        running: AtomicUsize,
+        most_running: AtomicUsize,
+        uploads: AtomicUsize,
     }
 
     #[async_trait]
@@ -374,6 +491,7 @@ mod tests {
                 protocol: Protocol::Sftp,
                 host: "localhost".into(),
                 port: 22,
+                username: "deploy".into(),
                 cipher: "mock".into(),
                 fingerprint: "SHA256:mock".into(),
                 host_key_trusted: true,
@@ -383,6 +501,30 @@ mod tests {
         }
         async fn list_dir(&self, _path: &str) -> Result<Vec<FileEntry>> {
             Ok(vec![])
+        }
+        async fn initial_dir(&self) -> Result<String> {
+            Ok("/".into())
+        }
+        async fn stat(&self, _path: &str) -> Result<Option<RemoteStat>> {
+            Ok(None)
+        }
+        async fn write_remote(
+            &self,
+            _local_path: &Path,
+            _remote_path: &str,
+            _progress: ProgressCallback,
+            _cancel: CancelFlag,
+        ) -> Result<u64> {
+            unreachable!("uploads are mocked as a whole")
+        }
+        async fn read_remote(
+            &self,
+            _remote_path: &str,
+            _local_path: &Path,
+            _progress: ProgressCallback,
+            _cancel: CancelFlag,
+        ) -> Result<u64> {
+            unreachable!("downloads are mocked as a whole")
         }
         async fn mkdir(&self, _path: &str) -> Result<()> {
             Ok(())
@@ -412,8 +554,12 @@ mod tests {
             if cancel.load(Ordering::Relaxed) {
                 return Err(HashiError::Cancelled);
             }
+            let running = self.running.fetch_add(1, Ordering::SeqCst) + 1;
+            self.most_running.fetch_max(running, Ordering::SeqCst);
+            self.uploads.fetch_add(1, Ordering::SeqCst);
             progress(50, 100);
             tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            self.running.fetch_sub(1, Ordering::SeqCst);
             progress(100, 100);
             Ok(100)
         }
@@ -448,9 +594,7 @@ mod tests {
         let (tx, mut rx) = mpsc::unbounded_channel();
         mgr.set_event_sender(tx);
 
-        let client: Arc<dyn RemoteClient> = Arc::new(MockClient {
-            should_fail: AtomicBool::new(false),
-        });
+        let client: Arc<dyn RemoteClient> = Arc::new(MockClient::default());
 
         let up_id = mgr.enqueue_upload(client.clone(), file, "/remote/sample.bin".into());
         let dl_id = mgr.enqueue_download(
@@ -487,6 +631,7 @@ mod tests {
         let mgr = TransferManager::new(2);
         let mock = Arc::new(MockClient {
             should_fail: AtomicBool::new(true),
+            ..Default::default()
         });
 
         let id = mgr.enqueue_upload(mock.clone(), file, "/remote/retry.bin".into());
@@ -502,5 +647,53 @@ mod tests {
         tokio::time::sleep(std::time::Duration::from_millis(60)).await;
 
         assert_eq!(mgr.snapshot()[0].status, TransferStatus::Completed);
+    }
+
+    #[tokio::test]
+    async fn uploads_to_one_file_never_overlap_and_queued_ones_merge() {
+        let mgr = TransferManager::new(4);
+        let mock = Arc::new(MockClient::default());
+        let enqueue =
+            || mgr.enqueue_upload(mock.clone(), "/tmp/site.css".into(), "/www/site.css".into());
+
+        let first = enqueue();
+        tokio::time::sleep(Duration::from_millis(3)).await; // now running
+        let second = enqueue();
+        let third = enqueue();
+        assert_ne!(first, second, "a running upload may have read old contents already");
+        assert_eq!(second, third, "a waiting upload covers later changes");
+
+        assert_eq!(mgr.completion(second).await.unwrap(), TransferStatus::Completed);
+        assert_eq!(mock.most_running.load(Ordering::SeqCst), 1);
+        assert_eq!(mock.uploads.load(Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test]
+    async fn retry_after_cancel_is_not_overwritten_by_the_old_attempt() {
+        let mgr = TransferManager::new(1);
+        let mock = Arc::new(MockClient::default());
+        let blocker = mgr.enqueue_upload(mock.clone(), "/tmp/a".into(), "/a".into());
+        let id = mgr.enqueue_upload(mock.clone(), "/tmp/b".into(), "/b".into());
+
+        assert!(mgr.cancel(id));
+        assert_eq!(mgr.completion(id).await.unwrap(), TransferStatus::Cancelled);
+        assert!(mgr.retry(id, mock.clone()));
+
+        assert_eq!(mgr.completion(blocker).await.unwrap(), TransferStatus::Completed);
+        assert_eq!(mgr.completion(id).await.unwrap(), TransferStatus::Completed);
+        assert_eq!(mock.uploads.load(Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test]
+    async fn cancelling_everything_stops_queued_and_running_transfers() {
+        let mgr = TransferManager::new(1);
+        let mock = Arc::new(MockClient::default());
+        for name in ["/a", "/b", "/c"] {
+            mgr.enqueue_upload(mock.clone(), name.into(), name.into());
+        }
+        mgr.cancel_active();
+        mgr.idle(Duration::from_secs(1)).await;
+        assert!(mgr.snapshot().iter().all(|i| i.status == TransferStatus::Cancelled));
+        assert_eq!(mock.running.load(Ordering::SeqCst), 0);
     }
 }

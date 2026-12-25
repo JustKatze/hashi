@@ -756,11 +756,12 @@ checksum = "e5274423e17b7c9fc20b6e7e208532f9b19825d82dfd615708b70edd83df41f1"
 
 [[package]]
 name = "hashi-app"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "chrono",
  "hashi-core",
  "rune",
+ "tempfile",
  "tokio",
  "tracing",
  "tracing-subscriber",
@@ -769,7 +770,7 @@ dependencies = [
 
 [[package]]
 name = "hashi-core"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "async-trait",
  "chrono",

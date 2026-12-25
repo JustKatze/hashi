@@ -100,7 +100,13 @@ pub fn topbar(s: &HashiState, t: HashiTheme) -> El {
     let key_pill = key_selector_pill(s, t, key_prefix);
 
     let is_connected_live = s.session.is_some() && !s.is_demo;
-    let cta_label = if is_connected_live { "Trennen" } else { "Verbinden" };
+    let cta_label = if is_connected_live {
+        "Trennen"
+    } else if s.connecting {
+        "Abbrechen"
+    } else {
+        "Verbinden"
+    };
     let cta = el()
         .key("connect-btn")
         .role("button")
@@ -117,7 +123,7 @@ pub fn topbar(s: &HashiState, t: HashiTheme) -> El {
         .on_press(move |s: &mut HashiState| {
             s.protocol_menu_open = false;
             s.key_menu_open = false;
-            if s.session.is_some() && !s.is_demo {
+            if (s.session.is_some() || s.connecting) && !s.is_demo {
                 s.push_action(UiAction::Disconnect);
             } else {
                 s.push_action(UiAction::Connect);
@@ -217,8 +223,7 @@ pub fn protocol_dropdown(s: &HashiState, t: HashiTheme) -> El {
                 .fill(if active { t.accent_soft } else { rune::Color::TRANSPARENT })
                 .hover(if active { t.accent_soft } else { t.hover })
                 .on_press(move |s: &mut HashiState| {
-                    s.protocol = proto;
-                    s.port_input = crate::state::text_edit(&proto.default_port().to_string());
+                    s.set_protocol(proto);
                     s.protocol_menu_open = false;
                 })
                 .child(
@@ -373,8 +378,7 @@ pub fn key_dropdown(s: &HashiState, t: HashiTheme) -> El {
         None,
         keyfile_active,
         |s| {
-            s.auth_method = AuthMethod::default();
-            s.key_input = crate::state::text_edit("id_ed25519");
+            s.set_auth_method(AuthMethod::default());
             s.key_menu_open = false;
         },
     ));
@@ -467,8 +471,7 @@ pub fn key_dropdown(s: &HashiState, t: HashiTheme) -> El {
         None,
         pw_active,
         |s| {
-            s.auth_method = AuthMethod::Password(String::new());
-            s.key_input = crate::state::text_edit("");
+            s.set_auth_method(AuthMethod::Password(String::new()));
             s.key_menu_open = false;
         },
     ));

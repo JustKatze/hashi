@@ -1,5 +1,4 @@
 use std::path::{Path, PathBuf};
-use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -7,16 +6,20 @@ use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use russh::client::{self, Handle, Handler};
 use russh::Disconnect;
-use russh::keys::{load_secret_key, HashAlg, PrivateKeyWithHashAlg, PublicKey};
+use russh::keys::{load_secret_key, HashAlg, PrivateKey, PrivateKeyWithHashAlg, PublicKey};
 use russh_sftp::client::SftpSession;
-use russh_sftp::protocol::FileAttributes;
+use russh_sftp::protocol::{FileAttributes, StatusCode};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::sync::Mutex;
+use tokio::task::JoinSet;
 
-use crate::client::{CancelFlag, ProgressCallback, RemoteClient};
-use crate::local_fs::{expand_path, home_dir};
+use crate::client::{
+    connect_step, join_remote_path, transfer_step, CancelFlag, ProgressCallback, RemoteClient,
+};
+use crate::local_fs::{expand_path, home_dir, is_plain_name};
 use crate::model::{
-    format_permissions, AuthMethod, ConnectionProfile, FileEntry, HashiError, Result, SessionInfo,
+    format_permissions, AuthMethod, ConnectionProfile, FileEntry, HashiError, RemoteStat, Result,
+    SessionInfo,
 };
 use crate::profiles::{HostKeyTrust, KnownHostsStore};
 
@@ -26,20 +29,19 @@ const CHUNK_SIZE: usize = 64 * 1024;
 struct VerifiedKey {
     algorithm: String,
     fingerprint: String,
-    trusted: bool,
 }
 
 #[derive(Debug, Clone)]
 struct RejectedKey {
     algorithm: String,
     fingerprint: String,
+    previously_known: Option<String>,
 }
 
 struct HashiSshHandler {
     host: String,
     port: u16,
     known_hosts: Arc<Mutex<KnownHostsStore>>,
-    trust_unknown: bool,
     verified_key: Arc<Mutex<Option<VerifiedKey>>>,
     rejected_key: Arc<Mutex<Option<RejectedKey>>>,
 }
@@ -54,55 +56,28 @@ impl Handler for HashiSshHandler {
         let algorithm = server_public_key.algorithm().to_string();
         let fingerprint = server_public_key.fingerprint(HashAlg::Sha256).to_string();
 
-        let mut store = self.known_hosts.lock().await;
-        match store.check(&self.host, self.port, &fingerprint) {
+        let trust = self
+            .known_hosts
+            .lock()
+            .await
+            .check(&self.host, self.port, &fingerprint);
+        let previously_known = match trust {
             HostKeyTrust::Trusted => {
                 *self.verified_key.lock().await = Some(VerifiedKey {
                     algorithm,
                     fingerprint,
-                    trusted: true,
                 });
-                Ok(true)
+                return Ok(true);
             }
-            HostKeyTrust::Unknown => {
-                if self.trust_unknown {
-                    if let Err(err) = store.trust(&self.host, self.port, fingerprint.clone()) {
-                        tracing::warn!("Failed to persist known host: {err}");
-                    }
-                    *self.verified_key.lock().await = Some(VerifiedKey {
-                        algorithm,
-                        fingerprint,
-                        trusted: true,
-                    });
-                    Ok(true)
-                } else {
-                    *self.rejected_key.lock().await = Some(RejectedKey {
-                        algorithm,
-                        fingerprint,
-                    });
-                    Ok(false)
-                }
-            }
-            HostKeyTrust::Mismatch { .. } => {
-                if self.trust_unknown {
-                    if let Err(err) = store.trust(&self.host, self.port, fingerprint.clone()) {
-                        tracing::warn!("Failed to update known host: {err}");
-                    }
-                    *self.verified_key.lock().await = Some(VerifiedKey {
-                        algorithm,
-                        fingerprint,
-                        trusted: true,
-                    });
-                    Ok(true)
-                } else {
-                    *self.rejected_key.lock().await = Some(RejectedKey {
-                        algorithm,
-                        fingerprint,
-                    });
-                    Ok(false)
-                }
-            }
-        }
+            HostKeyTrust::Unknown => None,
+            HostKeyTrust::Mismatch { previous } => Some(previous),
+        };
+        *self.rejected_key.lock().await = Some(RejectedKey {
+            algorithm,
+            fingerprint,
+            previously_known,
+        });
+        Ok(false)
     }
 }
 
@@ -117,11 +92,20 @@ impl SftpClient {
     pub async fn connect(
         profile: &ConnectionProfile,
         known_hosts: Arc<Mutex<KnownHostsStore>>,
-        trust_unknown: bool,
     ) -> Result<Self> {
-        let mut config = client::Config::default();
-        config.inactivity_timeout = Some(Duration::from_secs(60));
-        config.keepalive_interval = Some(Duration::from_secs(30));
+        // Read the key first: a missing passphrase needs no connection.
+        let key_file = match &profile.auth {
+            AuthMethod::KeyFile { path, passphrase } => {
+                Some(load_key(path, passphrase.as_deref())?)
+            }
+            _ => None,
+        };
+
+        let config = client::Config {
+            inactivity_timeout: Some(Duration::from_secs(60)),
+            keepalive_interval: Some(Duration::from_secs(15)),
+            ..Default::default()
+        };
 
         let verified_key = Arc::new(Mutex::new(None));
         let rejected_key = Arc::new(Mutex::new(None));
@@ -130,14 +114,18 @@ impl SftpClient {
             host: profile.host.clone(),
             port: profile.port,
             known_hosts,
-            trust_unknown,
             verified_key: verified_key.clone(),
             rejected_key: rejected_key.clone(),
         };
 
         let addr = (profile.host.as_str(), profile.port);
         let connect_start = Instant::now();
-        let mut handle = match client::connect(Arc::new(config), addr, handler).await {
+        let connecting = connect_step(async {
+            client::connect(Arc::new(config), addr, handler)
+                .await
+                .map_err(|e| HashiError::Connection(e.to_string()))
+        });
+        let mut handle = match connecting.await {
             Ok(h) => h,
             Err(err) => {
                 if let Some(rejected) = rejected_key.lock().await.take() {
@@ -146,19 +134,18 @@ impl SftpClient {
                         port: profile.port,
                         algorithm: rejected.algorithm,
                         fingerprint: rejected.fingerprint,
+                        previously_known: rejected.previously_known,
                     });
                 }
-                return Err(HashiError::Connection(err.to_string()));
+                return Err(err);
             }
         };
         let latency_ms = connect_start.elapsed().as_millis() as u32;
 
         // Authenticate according to the configured method.
         let authed = match &profile.auth {
-            AuthMethod::KeyFile { path, passphrase } => {
-                let resolved = resolve_key_path(path);
-                let key_pair = load_secret_key(&resolved, passphrase.as_deref())
-                    .map_err(|e| HashiError::Auth(format!("Failed to load key {path}: {e}")))?;
+            AuthMethod::KeyFile { .. } => {
+                let key_pair = key_file.expect("loaded above for this method");
                 let best_hash = handle
                     .best_supported_rsa_hash()
                     .await
@@ -243,25 +230,34 @@ impl SftpClient {
         };
 
         if !authed {
-            return Err(HashiError::Auth("Authentication rejected by server".to_string()));
+            return Err(HashiError::Auth(
+                "Anmeldung vom Server abgelehnt".to_string(),
+            ));
         }
 
         // Open SFTP subsystem channel.
-        let channel = handle
-            .channel_open_session()
-            .await
-            .map_err(|e| HashiError::Protocol(format!("SSH channel error: {e}")))?;
-        channel
-            .request_subsystem(true, "sftp")
-            .await
-            .map_err(|e| HashiError::Protocol(format!("SFTP subsystem error: {e}")))?;
-        let sftp = SftpSession::new(channel.into_stream())
-            .await
-            .map_err(|e| HashiError::Protocol(format!("SFTP init error: {e}")))?;
+        let sftp = connect_step(async {
+            let channel = handle
+                .channel_open_session()
+                .await
+                .map_err(|e| HashiError::Protocol(format!("SSH channel error: {e}")))?;
+            channel
+                .request_subsystem(true, "sftp")
+                .await
+                .map_err(|e| HashiError::Protocol(format!("SFTP subsystem error: {e}")))?;
+            let config = russh_sftp::client::Config {
+                request_timeout_secs: 30,
+                ..Default::default()
+            };
+            SftpSession::new_with_config(channel.into_stream(), config)
+                .await
+                .map_err(|e| HashiError::Protocol(format!("SFTP init error: {e}")))
+        })
+        .await?;
 
         let key_info = verified_key.lock().await.clone();
         let (cipher, fingerprint, host_key_trusted) = match key_info {
-            Some(k) => (k.algorithm, k.fingerprint, k.trusted),
+            Some(k) => (k.algorithm, k.fingerprint, true),
             None => ("ssh".to_string(), String::new(), false),
         };
 
@@ -271,6 +267,7 @@ impl SftpClient {
             protocol: profile.protocol,
             host: profile.host.clone(),
             port: profile.port,
+            username: profile.username.clone(),
             cipher,
             fingerprint,
             host_key_trusted,
@@ -292,83 +289,122 @@ impl RemoteClient for SftpClient {
         self.session.clone()
     }
 
+    async fn initial_dir(&self) -> Result<String> {
+        self.sftp.canonicalize(".").await.map_err(sftp_error)
+    }
+
+    async fn stat(&self, path: &str) -> Result<Option<RemoteStat>> {
+        let link = match self.sftp.symlink_metadata(path).await {
+            Ok(attrs) => attrs,
+            Err(err) if is_not_found(&err) => return Ok(None),
+            Err(err) => return Err(sftp_error(err)),
+        };
+        let is_symlink = link.is_symlink();
+        let attrs = if is_symlink {
+            self.sftp.metadata(path).await.unwrap_or(link)
+        } else {
+            link
+        };
+        Ok(Some(RemoteStat {
+            is_dir: attrs.is_dir(),
+            is_symlink,
+            size: attrs.len(),
+            mode: attrs.permissions.map(|p| p & 0o7777),
+            owner: attrs.uid.zip(attrs.gid),
+        }))
+    }
+
     async fn list_dir(&self, path: &str) -> Result<Vec<FileEntry>> {
         let dir = self
             .sftp
             .read_dir(path)
             .await
-            .map_err(|e| HashiError::Protocol(e.to_string()))?;
+            .map_err(sftp_error)?;
 
-        let mut entries = Vec::new();
+        let mut found = Vec::new();
+        let mut links = JoinSet::new();
         for item in dir {
             let name = item.file_name();
-            if name == "." || name == ".." {
+            if !is_plain_name(&name) {
+                tracing::warn!("Server sent an invalid file name: {name:?}");
                 continue;
             }
-            let attrs = item.metadata();
-            let is_dir = attrs.is_dir();
-            let is_symlink = attrs.is_symlink();
-            let size = if is_dir { 0 } else { attrs.len() };
-            let modified = attrs
-                .mtime
-                .and_then(|ts| DateTime::<Utc>::from_timestamp(ts as i64, 0));
-            let mode = attrs.permissions.map(|p| p & 0o777);
-            let permissions = mode.map(|m| format_permissions(m, is_dir));
             let full_path = join_remote_path(path, &name);
-
-            entries.push(FileEntry {
-                name,
-                path: full_path,
-                is_dir,
-                is_symlink,
-                size,
-                modified,
-                permissions,
-                mode,
-            });
+            let attrs = item.metadata();
+            let is_symlink = attrs.is_symlink();
+            if is_symlink {
+                // Describe the target, so linked directories can be opened.
+                let (index, sftp, link) = (found.len(), self.sftp.clone(), full_path.clone());
+                links.spawn(async move { (index, sftp.metadata(link).await) });
+            }
+            found.push((name, full_path, is_symlink, attrs));
+        }
+        while let Some(Ok((index, target))) = links.join_next().await {
+            // A dangling link keeps its own attributes and shows as a file.
+            if let Ok(target) = target {
+                found[index].3 = target;
+            }
         }
 
-        Ok(entries)
+        Ok(found
+            .into_iter()
+            .map(|(name, path, is_symlink, attrs)| {
+                let is_dir = attrs.is_dir();
+                let mode = attrs.permissions.map(|p| p & 0o777);
+                FileEntry {
+                    name,
+                    path,
+                    is_dir,
+                    is_symlink,
+                    size: if is_dir { 0 } else { attrs.len() },
+                    modified: attrs
+                        .mtime
+                        .and_then(|ts| DateTime::<Utc>::from_timestamp(ts as i64, 0)),
+                    permissions: mode.map(|m| format_permissions(m, is_dir)),
+                    mode,
+                }
+            })
+            .collect())
     }
 
     async fn mkdir(&self, path: &str) -> Result<()> {
         self.sftp
             .create_dir(path)
             .await
-            .map_err(|e| HashiError::Protocol(e.to_string()))
+            .map_err(sftp_error)
     }
 
     async fn rename(&self, from: &str, to: &str) -> Result<()> {
         self.sftp
             .rename(from, to)
             .await
-            .map_err(|e| HashiError::Protocol(e.to_string()))
+            .map_err(sftp_error)
     }
 
     async fn remove_file(&self, path: &str) -> Result<()> {
         self.sftp
             .remove_file(path)
             .await
-            .map_err(|e| HashiError::Protocol(e.to_string()))
+            .map_err(sftp_error)
     }
 
     async fn remove_dir(&self, path: &str) -> Result<()> {
         self.sftp
             .remove_dir(path)
             .await
-            .map_err(|e| HashiError::Protocol(e.to_string()))
+            .map_err(sftp_error)
     }
 
     async fn chmod(&self, path: &str, mode: u32) -> Result<()> {
         let mut attrs = FileAttributes::empty();
-        attrs.permissions = Some(mode & 0o777);
+        attrs.permissions = Some(mode & 0o7777);
         self.sftp
             .set_metadata(path, attrs)
             .await
-            .map_err(|e| HashiError::Protocol(e.to_string()))
+            .map_err(sftp_error)
     }
 
-    async fn upload_file(
+    async fn write_remote(
         &self,
         local_path: &Path,
         remote_path: &str,
@@ -377,73 +413,41 @@ impl RemoteClient for SftpClient {
     ) -> Result<u64> {
         let mut local = tokio::fs::File::open(local_path).await?;
         let total = local.metadata().await?.len();
-
-        let mut remote = self
-            .sftp
-            .create(remote_path)
-            .await
-            .map_err(|e| HashiError::Protocol(e.to_string()))?;
+        let mut remote = self.sftp.create(remote_path).await.map_err(sftp_error)?;
 
         let mut buf = vec![0u8; CHUNK_SIZE];
         let mut transferred = 0u64;
         progress(0, total);
-
         loop {
-            if cancel.load(Ordering::Relaxed) {
-                let _ = remote.shutdown().await;
-                return Err(HashiError::Cancelled);
-            }
-            let n = local.read(&mut buf).await?;
+            let n = transfer_step(&cancel, local.read(&mut buf)).await?;
             if n == 0 {
                 break;
             }
-            remote.write_all(&buf[..n]).await?;
+            transfer_step(&cancel, remote.write_all(&buf[..n])).await?;
             transferred += n as u64;
             progress(transferred, total);
         }
-
-        remote.flush().await?;
-        remote.shutdown().await?;
+        transfer_step(&cancel, remote.flush()).await?;
+        transfer_step(&cancel, remote.shutdown()).await?;
         Ok(transferred)
     }
 
-    async fn download_file(
+    async fn read_remote(
         &self,
         remote_path: &str,
         local_path: &Path,
         progress: ProgressCallback,
         cancel: CancelFlag,
     ) -> Result<u64> {
-        let total = self
-            .sftp
-            .metadata(remote_path)
-            .await
-            .map(|m| m.len())
-            .unwrap_or(0);
-
-        let mut remote = self
-            .sftp
-            .open(remote_path)
-            .await
-            .map_err(|e| HashiError::Protocol(e.to_string()))?;
-
-        if let Some(parent) = local_path.parent() {
-            if !parent.as_os_str().is_empty() {
-                tokio::fs::create_dir_all(parent).await?;
-            }
-        }
+        let mut remote = self.sftp.open(remote_path).await.map_err(sftp_error)?;
+        let total = self.sftp.metadata(remote_path).await.map_or(0, |m| m.len());
         let mut local = tokio::fs::File::create(local_path).await?;
 
         let mut buf = vec![0u8; CHUNK_SIZE];
         let mut transferred = 0u64;
         progress(0, total);
-
         loop {
-            if cancel.load(Ordering::Relaxed) {
-                let _ = local.shutdown().await;
-                return Err(HashiError::Cancelled);
-            }
-            let n = remote.read(&mut buf).await?;
+            let n = transfer_step(&cancel, remote.read(&mut buf)).await?;
             if n == 0 {
                 break;
             }
@@ -451,9 +455,7 @@ impl RemoteClient for SftpClient {
             transferred += n as u64;
             progress(transferred, total);
         }
-
         local.flush().await?;
-        local.shutdown().await?;
         Ok(transferred)
     }
 
@@ -462,7 +464,7 @@ impl RemoteClient for SftpClient {
         self.sftp
             .canonicalize(".")
             .await
-            .map_err(|e| HashiError::Protocol(e.to_string()))?;
+            .map_err(sftp_error)?;
         Ok(start.elapsed().as_millis() as u32)
     }
 
@@ -489,11 +491,32 @@ fn resolve_key_path(raw: &str) -> PathBuf {
     }
 }
 
-fn join_remote_path(dir: &str, name: &str) -> String {
-    let trimmed = dir.trim_end_matches('/');
-    if trimmed.is_empty() {
-        format!("/{name}")
-    } else {
-        format!("{trimmed}/{name}")
+fn load_key(path: &str, passphrase: Option<&str>) -> Result<PrivateKey> {
+    load_secret_key(resolve_key_path(path), passphrase).map_err(|err| match err {
+        russh::keys::Error::KeyIsEncrypted => HashiError::PassphraseRequired {
+            path: path.to_string(),
+            wrong: false,
+        },
+        russh::keys::Error::IO(err) => {
+            HashiError::Auth(format!("Schlüssel {path} nicht lesbar: {err}"))
+        }
+        // The key itself was readable, so the passphrase must be what failed.
+        _ if passphrase.is_some() => HashiError::PassphraseRequired {
+            path: path.to_string(),
+            wrong: true,
+        },
+        err => HashiError::Auth(format!("Schlüssel {path} nicht lesbar: {err}")),
+    })
+}
+
+fn is_not_found(err: &russh_sftp::client::error::Error) -> bool {
+    matches!(err, russh_sftp::client::error::Error::Status(s) if s.status_code == StatusCode::NoSuchFile)
+}
+
+/// Refusals by the server are protocol errors; everything else means the connection failed.
+fn sftp_error(err: russh_sftp::client::error::Error) -> HashiError {
+    match err {
+        russh_sftp::client::error::Error::Status(_) => HashiError::Protocol(err.to_string()),
+        err => HashiError::Connection(err.to_string()),
     }
 }

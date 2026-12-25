@@ -4,8 +4,11 @@ use hashi_core::{TransferDirection, TransferItem, TransferStatus, format_speed_d
 use rune::{Align, Cursor, El, ScrollSpec, col, el, icon, row, text};
 
 use crate::icons;
-use crate::state::{HashiState, QueueTab};
+use crate::state::{HashiState, QueueTab, UiAction};
 use crate::theme::{HashiTheme, typo};
+
+/// More rows than anyone reads would only slow down drawing.
+const MAX_ROWS: usize = 200;
 
 pub fn queue_drawer(s: &HashiState, t: HashiTheme) -> El {
     let queue_count = s.active_queue_count();
@@ -42,6 +45,7 @@ pub fn queue_drawer(s: &HashiState, t: HashiTheme) -> El {
             QueueTab::Failed,
         ));
 
+    let visible = s.visible_transfers();
     let header = row()
         .key("queue-header")
         .w_full()
@@ -51,13 +55,26 @@ pub fn queue_drawer(s: &HashiState, t: HashiTheme) -> El {
         .justify_between()
         .border_sides([0.0, 0.0, t.hair, 0.0], t.border)
         .child(tabs)
-        .child(
+        .child(if s.queue_tab == QueueTab::Queue || visible.is_empty() {
             text(format!("{} parallele Verbindungen", s.max_parallel))
                 .font(typo::CAPTION)
-                .color(t.text_muted),
-        );
+                .color(t.text_muted)
+        } else {
+            el().key("queue-clear")
+                .role("button")
+                .label("Liste leeren")
+                .help("Entfernt alle erledigten und fehlgeschlagenen Übertragungen aus der Liste")
+                .focusable(true)
+                .cursor(Cursor::Pointer)
+                .h(24.0)
+                .px(8.0)
+                .radius(5.0)
+                .center()
+                .hover(t.hover)
+                .on_press(|s: &mut HashiState| s.push_action(UiAction::ClearFinished))
+                .child(text("Liste leeren").font(typo::CAPTION).color(t.text_secondary))
+        });
 
-    let visible = s.visible_transfers();
     let mut list = col()
         .key("queue-list")
         .w_full()
@@ -79,8 +96,17 @@ pub fn queue_drawer(s: &HashiState, t: HashiTheme) -> El {
                 .child(text(empty_msg).font(typo::CAPTION).color(t.text_muted)),
         );
     } else {
-        for (idx, item) in visible.iter().enumerate() {
+        for (idx, item) in visible.iter().take(MAX_ROWS).enumerate() {
             list = list.child(transfer_row(t, idx, item));
+        }
+        if visible.len() > MAX_ROWS {
+            list = list.child(
+                el().key("queue-more").w_full().h(32.0).shrink_by(0.0).center().child(
+                    text(format!("… und {} weitere", visible.len() - MAX_ROWS))
+                        .font(typo::CAPTION)
+                        .color(t.text_muted),
+                ),
+            );
         }
     }
 
@@ -198,9 +224,10 @@ fn transfer_row(t: HashiTheme, idx: usize, item: &TransferItem) -> El {
                 .shrink_by(0.0)
                 .child(
                     text(item.file_name.clone())
+                        .w_full()
                         .font(typo::BODY_MEDIUM)
                         .color(t.text_primary)
-                        .single_line(),
+                        .truncate(),
                 ),
         )
         .child(
@@ -208,9 +235,10 @@ fn transfer_row(t: HashiTheme, idx: usize, item: &TransferItem) -> El {
                 .min_w(0.0)
                 .child(
                     text(item.display_route())
+                        .w_full()
                         .font(typo::MONO_SM)
                         .color(t.text_muted)
-                        .single_line(),
+                        .truncate(),
                 ),
         )
         .child(progress_bar.shrink_by(0.0))
@@ -226,14 +254,51 @@ fn transfer_row(t: HashiTheme, idx: usize, item: &TransferItem) -> El {
                 ),
         )
         .child(
-            el().w(78.0)
+            // Room for the reason a transfer failed.
+            el().w(if matches!(item.status, TransferStatus::Failed(_)) {
+                    280.0
+                } else {
+                    78.0
+                })
                 .shrink_by(0.0)
                 .child(
                     text(status_text)
                         .w_full()
                         .font(typo::MONO_NUM_SM)
                         .color(t.text_muted)
-                        .align(Align::End),
+                        .align(Align::End)
+                        .truncate(),
                 ),
         )
+        .child(transfer_btn(t, item))
+}
+
+/// Cancels a transfer that isn't finished, or tries a failed one again.
+fn transfer_btn(t: HashiTheme, item: &TransferItem) -> El {
+    let slot = el().size(24.0, 24.0).shrink_by(0.0).center();
+    let (key, label, ic, action) = match item.status {
+        TransferStatus::Completed => return slot,
+        TransferStatus::Queued | TransferStatus::Running | TransferStatus::Paused => (
+            "transfer-cancel",
+            "Übertragung abbrechen",
+            &icons::CLOSE,
+            UiAction::CancelTransfer(item.id),
+        ),
+        TransferStatus::Failed(_) | TransferStatus::Cancelled => (
+            "transfer-retry",
+            "Erneut versuchen",
+            &icons::REFRESH,
+            UiAction::RetryTransfer(item.id),
+        ),
+    };
+    slot.key(key)
+        .role("button")
+        .label(label)
+        .help(label)
+        .focusable(true)
+        .cursor(Cursor::Pointer)
+        .radius(5.0)
+        .hover(t.hover)
+        .on_press(move |s: &mut HashiState| s.push_action(action.clone()))
+        .child(icon(ic, 12.0).color(t.text_secondary))
 }
