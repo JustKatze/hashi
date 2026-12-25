@@ -1186,7 +1186,7 @@ mod tests {
 
     struct App {
         rt: Runtime<HashiState>,
-        started: Instant,
+        last_frame: Instant,
         server: Child,
         dir: TempDir,
         port: u16,
@@ -1251,7 +1251,7 @@ mod tests {
 
             let mut app = App {
                 rt,
-                started: Instant::now(),
+                last_frame: Instant::now(),
                 server,
                 dir,
                 port,
@@ -1264,7 +1264,10 @@ mod tests {
         }
 
         fn frame(&mut self) {
-            self.rt.frame(self.started.elapsed().as_secs_f64());
+            let now = Instant::now();
+            // Rune wants the time since the last frame.
+            self.rt.frame((now - self.last_frame).as_secs_f64());
+            self.last_frame = now;
         }
 
         fn until(&mut self, what: &str, done: impl Fn(&HashiState) -> bool) {
@@ -1299,7 +1302,8 @@ mod tests {
             self.rt.state.user_input = text_edit("deploy");
             self.rt.state.key_input = text_edit("secret");
             self.click("connect-btn");
-            assert!(self.rt.state.connecting);
+            // A local server may already have answered.
+            assert!(self.rt.state.connecting || self.rt.state.session.is_some());
             self.until("the connection", |s| s.session.is_some());
         }
 
@@ -1383,7 +1387,12 @@ mod tests {
         app.frame();
         app.until("the error", |s| s.status_notice.is_some());
         assert_eq!(app.rt.state.remote_path, "/");
-        assert!(app.rt.find("status-notice").is_some());
+        assert!(
+            app.rt.find("status-notice").is_some(),
+            "not shown: {:?}, connected: {}",
+            app.rt.state.status_notice,
+            app.rt.state.session.is_some()
+        );
 
         app.click("connect-btn");
         app.until("the end of the session", |s| s.session.is_none());
